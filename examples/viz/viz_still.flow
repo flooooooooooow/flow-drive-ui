@@ -1,0 +1,80 @@
+# Renders still frames of the gearbox view and the engine panel from a fixed state into PPM files,
+# without a window. Used while designing the views.
+import hud.draw { HudDisplay, hdClear }
+import hud.hud { hud_display_new }
+import hud.image { hdWritePpm }
+import vehicle.drivetrain { dtrCombustionSaloon, dtrElectricCar }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, eng_sys_new, eng_step, eng_finish_cycle }
+import engine.eng_util { eng_rpm_to_rads }
+import viz.state { VizState, vizStateNew, vizFillEngine }
+import viz.cycle { vizCycRecord }
+import vehicle.drivetrain { DtrParams }
+import viz.gearbox { VizGearView, vizGearViewNew, vizGearUpdate, vizDrawGearbox }
+import viz.enginepanel { VizPanel, vizPanelNew, vizPanelUpdate, vizDrawEnginePanel }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function main() -> i32 {
+    let w: i32 = 1440
+    let h: i32 = 900
+    let px: ptr<u8> = calloc((w * h * 3) as i64, 1) as ptr<u8>
+    let d: ptr<HudDisplay> = hud_display_new(px, w, h, 1.0)
+    let s: ptr<VizState> = vizStateNew()
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.dtheta = 2.0
+    let e: ptr<EngSys> = eng_sys_new(pr)
+    e.fixed_speed = 1
+    e.omega = eng_rpm_to_rads(3000.0)
+    e.throttle = 0.6
+    e.adv = 24.0
+    let pn: ptr<VizPanel> = vizPanelNew(pr)
+    for i in 0 to 720 * 14 step 1 {
+        eng_step(e)
+        if e.theta < -359.0 and e.theta > -361.0 {
+            eng_finish_cycle(e)
+        }
+        vizCycRecord(pn.cyc, e)
+    }
+    println("cycles", pn.cyc.cycles, "pmax", pn.cyc.pmax, "x50", pn.cyc.x50, "work", pn.cyc.wNet, "imep*vd", e.last.imep_n * e.g.vd)
+    s.gear = 3.0
+    s.gear_pending = 3.0
+    s.rpm = 3000.0
+    s.rpm_redline = 7200.0
+    vizFillEngine(s, e)
+    pn.visible = 1
+    pn.slide = 1.0
+    pn.theta = 20.0
+    for i in 0 to 40 step 1 {
+        vizPanelUpdate(pn, s, 0.0167)
+    }
+    pn.py = 8.0
+    pn.px = 1440.0 - 340.0 - 12.0
+    hdClear(d, 0x3A4A5C)
+    vizDrawEnginePanel(d, s, pn)
+    hdWritePpm("build/viz_still_d.ppm", px, w, h)
+    # the gearbox view in third gear, as a cutaway and as a schematic
+    let gv: ptr<VizGearView> = vizGearViewNew(dtrCombustionSaloon())
+    s.gear = 3.0
+    s.gear_pending = 3.0
+    s.engine_torque_nm = 160.0
+    s.clutch_torque_nm = 160.0
+    s.wheel_w_rl = 90.0
+    s.wheel_w_rr = 88.0
+    s.wheel_w_fl = 89.0
+    s.wheel_w_fr = 89.0
+    gv.slide = 1.0
+    for i in 0 to 30 step 1 {
+        vizGearUpdate(gv, s, 0.0167)
+    }
+    hdClear(d, 0x3A4A5C)
+    vizDrawGearbox(d, s, gv)
+    hdWritePpm("build/viz_still_a.ppm", px, w, h)
+    gv.mode = 1
+    hdClear(d, 0x3A4A5C)
+    vizDrawGearbox(d, s, gv)
+    hdWritePpm("build/viz_still_b.ppm", px, w, h)
+    return 0
+}

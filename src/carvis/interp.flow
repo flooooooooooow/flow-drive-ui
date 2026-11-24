@@ -1,0 +1,64 @@
+# @module carvis.interp
+# Blends two vehicle states for drawing between physics steps. Position, steer angle and the
+# corner heights and spin angles are interpolated linearly and the orientation by spherical
+# linear interpolation of the quaternion. Everything else is taken from the newer state.
+
+import vehicle.vmath { Vec3d, Quatd, vec }
+import vehicle.vehicle { VehicleState }
+import vehicle.suspension { CornerState }
+
+export function wiLerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+export function wiVec(a: Vec3d, b: Vec3d, t: f64) -> Vec3d {
+    return vec(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+}
+
+# Shortest-arc spherical interpolation. Falls back to a normalised linear blend for nearly equal
+# rotations, where the sine in the denominator is close to zero.
+export function wiSlerp(a: Quatd, b0: Quatd, t: f64) -> Quatd {
+    let mut b: Quatd = b0
+    let mut dot: f64 = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+    if dot < 0.0 {
+        b = Quatd { w: -b.w, x: -b.x, y: -b.y, z: -b.z }
+        dot = -dot
+    }
+    let mut ka: f64 = 1.0 - t
+    let mut kb: f64 = t
+    if dot < 0.9995 {
+        let th: f64 = acos(dot)
+        let s: f64 = sin(th)
+        ka = sin((1.0 - t) * th) / s
+        kb = sin(t * th) / s
+    }
+    let w: f64 = ka * a.w + kb * b.w
+    let x: f64 = ka * a.x + kb * b.x
+    let y: f64 = ka * a.y + kb * b.y
+    let z: f64 = ka * a.z + kb * b.z
+    let n: f64 = sqrt(w * w + x * x + y * y + z * z)
+    return Quatd { w: w / n, x: x / n, y: y / n, z: z / n }
+}
+
+function wiCorner(a: CornerState, b: CornerState, t: f64) -> CornerState {
+    return CornerState {
+        hubHeight: wiLerp(a.hubHeight, b.hubHeight, t),
+        hubVelocity: b.hubVelocity,
+        spin: b.spin,
+        spinAngle: wiLerp(a.spinAngle, b.spinAngle, t),
+        inContact: b.inContact
+    }
+}
+
+# The state a fraction t of the way from a to b.
+export function wiState(a: VehicleState, b: VehicleState, t: f64) -> VehicleState {
+    let mut r: VehicleState = b
+    r.position = wiVec(a.position, b.position, t)
+    r.orientation = wiSlerp(a.orientation, b.orientation, t)
+    r.steer = wiLerp(a.steer, b.steer, t)
+    r.c0 = wiCorner(a.c0, b.c0, t)
+    r.c1 = wiCorner(a.c1, b.c1, t)
+    r.c2 = wiCorner(a.c2, b.c2, t)
+    r.c3 = wiCorner(a.c3, b.c3, t)
+    return r
+}

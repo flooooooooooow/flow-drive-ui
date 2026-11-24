@@ -1,0 +1,73 @@
+# Bakes the car assets: reads the raw converted OBJ levels of detail, adds smooth normals (crease split)
+# and baked ambient occlusion, and writes the final OBJ files to assets/cars. The saloon wheels are
+# generated here. Paths come from the constants. Run:
+#   flow run examples/carvis/carvis_bake.flow
+import carvis.cv_spec { CvSpec }
+import carvis.cv_wheel { cvBuildWheel }
+import carvis.cv_mesh { CvMesh, cvMeshFinalize, cvMeshNormals }
+import carvis.cv_obj { cvObjWrite, cvObjLoad }
+import carvis.cv_ao { cvBakeAO, cvBakeWheelAO }
+import carvis.cv_cars { cvSpecConceptFile, cvSpecSaloonFile }
+
+const RAW: string = "/private/tmp/claude-501/-Users-abhishekshivakumar-flow-physics-full/9e02519d-a54d-45dd-8d51-bf18fd010140/scratchpad"
+const OUT: string = "assets/cars"
+
+function lodName(name: string, part: i32, lod: i32) -> string {
+    let mut p: string = "_body_lod"
+    if part == 1 {
+        p = "_wheel_lod"
+    }
+    if lod == 0 {
+        return name + p + "0.obj"
+    }
+    if lod == 1 {
+        return name + p + "1.obj"
+    }
+    return name + p + "2.obj"
+}
+
+function bakeCar(rawDir: string, name: string, s: CvSpec, genWheel: bool) -> bool {
+    let b: ptr<ptr<CvMesh>> = calloc(3, 8) as ptr<ptr<CvMesh>>
+    for lod in 0 to 3 {
+        let m: ptr<CvMesh> = cvObjLoad(rawDir + "/" + lodName(name, 0, lod))
+        if m == null {
+            println("missing body")
+            return false
+        }
+        cvMeshNormals(m, 40.0)
+        b[lod] = m
+    }
+    for lod in 0 to 3 {
+        cvBakeAO(b[lod], b[2], s)
+        cvObjWrite(b[lod], OUT + "/" + lodName(name, 0, lod), "carvis body, car frame, see docs/car-visuals.md")
+        println(b[lod].nt)
+    }
+    for lod in 0 to 3 {
+        let mut w: ptr<CvMesh> = null
+        if genWheel {
+            w = cvBuildWheel(s, lod)
+            cvMeshFinalize(w)
+        } else {
+            w = cvObjLoad(rawDir + "/" + lodName(name, 1, lod))
+        }
+        if w == null {
+            println("missing wheel")
+            return false
+        }
+        cvMeshNormals(w, 35.0)
+        cvBakeWheelAO(w, s)
+        cvObjWrite(w, OUT + "/" + lodName(name, 1, lod), "carvis wheel, hub at the origin, axle +z outward")
+    }
+    return true
+}
+
+extern { function calloc(n: i64, size: i64) -> ptr<void> }
+
+function main() -> i32 {
+    let ok1: bool = bakeCar(RAW + "/out", "concept", cvSpecConceptFile(), false)
+    let ok2: bool = bakeCar(RAW + "/out2", "saloon", cvSpecSaloonFile(), true)
+    if ok1 and ok2 {
+        return 0
+    }
+    return 1
+}

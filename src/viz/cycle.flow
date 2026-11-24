@@ -1,0 +1,318 @@
+# @module viz.cycle
+# The crank-angle record of one cylinder, and the geometry of the slider-crank drawn from it.
+#
+# How the engine panel animates the thermodynamics without computing it again. The crank-resolved
+# engine (libraries/vehicle-sim/src/engine) steps in small crank angles. vizCycRecord reads the state of cylinder 1 after a
+# step and stores pressure, the two zone temperatures, the burned mass fraction and the gas torque in
+# a table of VIZ_NB bins over the 720 degree cycle (2 degrees per bin). The bins of the running cycle
+# fill one buffer. When the crank passes the end of the cycle the buffer becomes the last cycle, and
+# the metrics of that cycle (peak pressure, spark, 10, 50 and 90 percent burned angles, net work)
+# are computed once. The panel replays the last cycle: for any crank angle it reads the table with
+# linear interpolation (vizCycAt). The other cylinders read the same table at their own crank angle,
+# so they show the same cycle shifted by their firing offset.
+#
+# Cost. vizCycRecord costs a few reads and writes per engine step. Replay costs one interpolation
+# per channel per cylinder per frame. Nothing here calls the thermodynamics.
+#
+# Convention of the engine: crank angle in degrees, 0 at firing TDC of the cylinder, expansion 0 to
+# 180, exhaust 180 to 360, intake -360 to -180, compression -180 to 0. Names carry a viz prefix.
+
+import engine.eng_engine { EngSys }
+import engine.eng_geom { EngGeom, eng_cyl_angle, eng_vol }
+import engine.eng_cyl { EngCyl }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const VIZ_NB: i32 = 360
+export const VIZ_CH: i32 = 5
+export const VIZ_CH_P: i32 = 0
+export const VIZ_CH_TU: i32 = 1
+export const VIZ_CH_TB: i32 = 2
+export const VIZ_CH_XB: i32 = 3
+export const VIZ_CH_TQ: i32 = 4
+
+export struct VizCycle {
+    nb: i32,
+    cur: ptr<f64>,
+    last: ptr<f64>,
+    smp: ptr<f64>,
+    prv: ptr<f64>,
+    lastBin: i32,
+    cycles: i32,
+    ready: i32,
+    spark: f64,
+    x10: f64,
+    x50: f64,
+    x90: f64,
+    pmax: f64,
+    pmaxAt: f64,
+    hrrMax: f64,
+    xb0: f64,
+    xb1: f64,
+    wNet: f64,
+    wGross: f64,
+    rpm: f64,
+    adv: f64,
+    thr: f64
+}
+
+export function vizCycNew() -> ptr<VizCycle> {
+    let c: ptr<VizCycle> = calloc(1, sizeof<VizCycle>()) as ptr<VizCycle>
+    c.nb = VIZ_NB
+    c.cur = calloc((VIZ_NB * VIZ_CH) as i64, 8) as ptr<f64>
+    c.last = calloc((VIZ_NB * VIZ_CH) as i64, 8) as ptr<f64>
+    c.smp = calloc(VIZ_CH as i64, 8) as ptr<f64>
+    c.prv = calloc(VIZ_CH as i64, 8) as ptr<f64>
+    c.lastBin = -1
+    return c
+}
+
+function vizBinOf(th: f64) -> i32 {
+    let mut b: i32 = floor((th + 360.0) / 720.0 * (VIZ_NB as f64) + 0.5) as i32
+    if b < 0 {
+        b = 0
+    }
+    if b >= VIZ_NB {
+        b = b - VIZ_NB
+    }
+    return b
+}
+
+# Angle of the sample of bin b, degrees. A bin holds the state at the angle -360 + b * 720 / VIZ_NB, and a
+# state at another angle goes to the nearest bin.
+export function vizBinAngle(b: i32) -> f64 {
+    return -360.0 + (b as f64) * 720.0 / (VIZ_NB as f64)
+}
+
+function vizPut(buf: ptr<f64>, b: i32, v: ptr<f64>) -> void {
+    for k in 0 to VIZ_CH step 1 {
+        buf[k * VIZ_NB + b] = v[k]
+    }
+}
+
+# Fill bins from a (exclusive) to b (inclusive) by interpolating from the previous sample to the new one.
+function vizFill(c: ptr<VizCycle>, a: i32, b: i32) -> void {
+    let n: i32 = b - a
+    if n < 1 {
+        return
+    }
+    let tmp: ptr<f64> = calloc(VIZ_CH as i64, 8) as ptr<f64>
+    for i in 1 to n + 1 step 1 {
+        let f: f64 = (i as f64) / (n as f64)
+        for k in 0 to VIZ_CH step 1 {
+            tmp[k] = c.prv[k] + f * (c.smp[k] - c.prv[k])
+        }
+        vizPut(c.cur, a + i, tmp)
+    }
+    free_viz(tmp)
+}
+
+extern {
+    function free(p: ptr<void>) -> void
+}
+
+function free_viz(p: ptr<f64>) -> void {
+    free(p as ptr<void>)
+}
+
+# The engine state after a step goes into the table. Call it after every eng_step, or after any
+# subset of them. Steps farther apart than one bin are interpolated.
+export function vizCycRecord(c: ptr<VizCycle>, s: ptr<EngSys>) -> void {
+    let e: ptr<EngCyl> = s.cyl
+    let th: f64 = eng_cyl_angle(s.g, 0, s.theta)
+    let b: i32 = vizBinOf(th)
+    let mut p: f64 = e.p
+    let mut tu: f64 = e.T
+    let mut tb: f64 = e.T
+    let mut xb: f64 = 0.0
+    if e.mode == 1 {
+        tu = e.tud.v
+        tb = e.tbd.v
+        xb = e.mbd.v / e.mtot
+    } else {
+        let m: f64 = e.mF + e.mB
+        if m > 0.0 {
+            xb = e.mB / m
+        }
+    }
+    c.smp[VIZ_CH_P] = p / 1.0e5
+    c.smp[VIZ_CH_TU] = tu
+    c.smp[VIZ_CH_TB] = tb
+    c.smp[VIZ_CH_XB] = xb
+    c.smp[VIZ_CH_TQ] = s.tgas_inst
+    c.rpm = s.omega * 9.549296585513721
+    c.adv = s.adv
+    c.thr = s.throttle
+    if c.lastBin < 0 {
+        c.lastBin = b
+        vizPut(c.cur, b, c.smp)
+        for k in 0 to VIZ_CH step 1 {
+            c.prv[k] = c.smp[k]
+        }
+        return
+    }
+    if b != c.lastBin {
+        if b < c.lastBin - VIZ_NB / 2 {
+            # wrapped past the end of the cycle: finish the tail, close the cycle, start the next
+            vizFill(c, c.lastBin, VIZ_NB - 1)
+            vizCycFinish(c, s)
+            vizPut(c.cur, 0, c.smp)
+            vizFill(c, 0, b)
+        } else {
+            vizFill(c, c.lastBin, b)
+        }
+        c.lastBin = b
+    }
+    for k in 0 to VIZ_CH step 1 {
+        c.prv[k] = c.smp[k]
+    }
+}
+
+# Replay value of a channel at crank angle th (degrees, engine convention), linear in the angle with
+# wrap. The table holds the values at the bin angles.
+export function vizCycAt(c: ptr<VizCycle>, ch: i32, th: f64) -> f64 {
+    let f: f64 = (th + 360.0) / 720.0 * (VIZ_NB as f64)
+    let mut i0: i32 = floor(f) as i32
+    let w: f64 = f - (i0 as f64)
+    let mut i1: i32 = i0 + 1
+    while i0 < 0 {
+        i0 = i0 + VIZ_NB
+    }
+    while i1 < 0 {
+        i1 = i1 + VIZ_NB
+    }
+    i0 = i0 % VIZ_NB
+    i1 = i1 % VIZ_NB
+    let a: f64 = c.last[ch * VIZ_NB + i0]
+    let b: f64 = c.last[ch * VIZ_NB + i1]
+    return a + w * (b - a)
+}
+
+# Net indicated work of the loop in the table, J: the integral of p dV around the 720 degrees by the
+# trapezoid rule on the bin centres, closed from the last bin to the first.
+export function vizCycWork(c: ptr<VizCycle>, g: EngGeom, gross: bool) -> f64 {
+    let mut w: f64 = 0.0
+    for i in 0 to VIZ_NB step 1 {
+        let j: i32 = (i + 1) % VIZ_NB
+        let pi: f64 = c.last[VIZ_CH_P * VIZ_NB + i] * 1.0e5
+        let pj: f64 = c.last[VIZ_CH_P * VIZ_NB + j] * 1.0e5
+        let dv: f64 = eng_vol(g, vizBinAngle(j)) - eng_vol(g, vizBinAngle(i))
+        let th: f64 = vizBinAngle(i)
+        if gross and (th < -180.0 or th >= 180.0) {
+            continue
+        }
+        w = w + 0.5 * (pi + pj) * dv
+    }
+    return w
+}
+
+function vizFirstCross(c: ptr<VizCycle>, lo: f64, hi: f64, level: f64, x0: f64, x1: f64) -> f64 {
+    let mut i: i32 = vizBinOf(lo)
+    let iEnd: i32 = vizBinOf(hi)
+    while i < iEnd {
+        let xn: f64 = (c.last[VIZ_CH_XB * VIZ_NB + i] - x0) / (x1 - x0)
+        let xm: f64 = (c.last[VIZ_CH_XB * VIZ_NB + i + 1] - x0) / (x1 - x0)
+        if xn < level and xm >= level {
+            let f: f64 = (level - xn) / (xm - xn)
+            return vizBinAngle(i) + f * 720.0 / (VIZ_NB as f64)
+        }
+        i = i + 1
+    }
+    return 1.0e9
+}
+
+function vizCycFinish(c: ptr<VizCycle>, s: ptr<EngSys>) -> void {
+    let t: ptr<f64> = c.last
+    c.last = c.cur
+    c.cur = t
+    c.cycles = c.cycles + 1
+    c.ready = 1
+    c.spark = -c.adv
+    let mut pm: f64 = 0.0
+    let mut at: f64 = 0.0
+    for i in 0 to VIZ_NB step 1 {
+        let v: f64 = c.last[VIZ_CH_P * VIZ_NB + i]
+        if v > pm {
+            pm = v
+            at = vizBinAngle(i)
+        }
+    }
+    c.pmax = pm
+    c.pmaxAt = at
+    # burn angles from the burned mass fraction, scaled between its value just before the spark
+    # (residual gas) and its largest value in the window from the spark to 180 degrees
+    let a0: f64 = c.spark - 2.0
+    let x0: f64 = vizCycAt(c, VIZ_CH_XB, a0)
+    let mut x1: f64 = x0
+    let mut th: f64 = a0
+    while th < 150.0 {
+        let v: f64 = vizCycAt(c, VIZ_CH_XB, th)
+        if v > x1 {
+            x1 = v
+        }
+        th = th + 2.0
+    }
+    c.xb0 = x0
+    c.xb1 = x1
+    let mut hm: f64 = 0.0
+    if x1 - x0 > 0.2 {
+        let mut t2: f64 = a0
+        while t2 < 150.0 {
+            let dx: f64 = (vizCycAt(c, VIZ_CH_XB, t2 + 1.0) - vizCycAt(c, VIZ_CH_XB, t2 - 1.0)) * 0.5 / (x1 - x0)
+            if dx > hm {
+                hm = dx
+            }
+            t2 = t2 + 1.0
+        }
+    }
+    c.hrrMax = hm
+    if x1 - x0 > 0.2 {
+        c.x10 = vizFirstCross(c, a0, 150.0, 0.1, x0, x1)
+        c.x50 = vizFirstCross(c, a0, 150.0, 0.5, x0, x1)
+        c.x90 = vizFirstCross(c, a0, 150.0, 0.9, x0, x1)
+    } else {
+        c.x10 = 1.0e9
+        c.x50 = 1.0e9
+        c.x90 = 1.0e9
+    }
+    c.wNet = vizCycWork(c, s.g, false)
+    c.wGross = vizCycWork(c, s.g, true)
+}
+
+# ---- Slider-crank pose ---------------------------------------------------------------------------
+
+# The linkage of one cylinder built from the crank angle by construction, in metres with y up and the
+# crank centre at the origin. The crank pin is at (a sin t, a cos t). The wrist pin is on the cylinder
+# axis x = 0 at the height where its distance to the crank pin is the rod length. The distance of the
+# piston from TDC is then  a + l - yWrist, which equals  a (1 - cos t) + l - sqrt(l^2 - a^2 sin^2 t).
+export struct VizPose {
+    pinX: f64,
+    pinY: f64,
+    wristY: f64,
+    travel: f64,
+    rodAngle: f64
+}
+
+export function vizPose(a: f64, l: f64, thetaDeg: f64) -> VizPose {
+    let t: f64 = thetaDeg * 0.017453292519943295
+    let px: f64 = a * sin(t)
+    let py: f64 = a * cos(t)
+    let yw: f64 = py + sqrt(l * l - px * px)
+    return VizPose { pinX: px, pinY: py, wristY: yw, travel: a + l - yw, rodAngle: atan2(px, yw - py) }
+}
+
+# Stroke of a cylinder at crank angle th: 0 expansion, 1 exhaust, 2 intake, 3 compression.
+export function vizStroke(th: f64) -> i32 {
+    if th >= 0.0 and th < 180.0 {
+        return 0
+    }
+    if th >= 180.0 {
+        return 1
+    }
+    if th < -180.0 {
+        return 2
+    }
+    return 3
+}

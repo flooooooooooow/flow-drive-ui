@@ -1,0 +1,212 @@
+# @module viz.ui
+# The interface of the two drawings for a host program: one struct that holds the gearbox view and
+# the engine panel, the keys, the layout rules that keep both clear of the HUD, and the calls that
+# update and draw them. docs/powertrain-viz.md has the same text with the rules in a table.
+#
+#   let u: ptr<VizUi> = vizUiNew(dtrParams, engParams)
+#   ... every frame, after the HUD telemetry has been filled:
+#   vizKeysPoll(g, u)                         # P, B and K
+#   vizFillFromHifi(state, s, diag, input, params, engineOrNull)
+#   vizUiUpdate(u, state, dt)                 # dt: simulated seconds since the last frame
+#   vizUiLayout(u, d, hudLayout)              # where the HUD layout is 0 cockpit ... 4 debug
+#   vizUiDraw(d, state, u)                    # before hud_draw, so that the HUD stays on top
+#
+# Layout. A point is the HUD point: the display scale times the layout factor
+# k = min(width / 1440, height / 900), never below 0.6, as hud.hud computes it. The gearbox is anchored
+# to the top right and the panel below it when both are open. Their rectangles are chosen for each HUD layout so
+# that they stay off the controls of that layout (the table in the documentation). When a rectangle
+# would be too large for the free space it is scaled down. Names carry a viz prefix.
+
+import "stdlib/gfx.flow"
+import hud.draw { HudDisplay, hdMinF, hdMaxF, hdClampF }
+import vehicle.drivetrain { DtrParams }
+import engine.eng_params { EngParams }
+import viz.gearbox { VizGearView, VIZ_GB_W, VIZ_GB_H, VIZ_VIEW_CUTAWAY, VIZ_VIEW_SCHEMATIC, vizGearViewNew, vizGearUpdate, vizDrawGearbox }
+import viz.enginepanel { VizPanel, VIZ_PN_W, VIZ_PN_H, vizPanelNew, vizPanelUpdate, vizDrawEnginePanel }
+import viz.state { VizState }
+import viz.shadow { VizShadow, vizShadowNew, vizShadowAdvance }
+import engine.eng_engine { EngSys }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# macOS key codes, as in stdlib/gfx.flow and hud.keys
+export const VIZK_P: i32 = 35
+export const VIZK_B: i32 = 11
+export const VIZK_K: i32 = 40
+
+export const VIZ_LAYOUT_COCKPIT: i32 = 0
+export const VIZ_LAYOUT_CHASE: i32 = 1
+export const VIZ_LAYOUT_RACE: i32 = 2
+export const VIZ_LAYOUT_TELEMETRY: i32 = 3
+export const VIZ_LAYOUT_DEBUG: i32 = 4
+
+export struct VizUi {
+    gb: ptr<VizGearView>,
+    pn: ptr<VizPanel>,
+    mask: i32,
+    shadow: ptr<VizShadow>,
+    shadowSteps: i32,
+    stepsLast: i32
+}
+
+export function vizUiNew(dp: DtrParams, ep: EngParams) -> ptr<VizUi> {
+    let u: ptr<VizUi> = calloc(1, sizeof<VizUi>()) as ptr<VizUi>
+    u.gb = vizGearViewNew(dp)
+    u.pn = vizPanelNew(ep)
+    u.shadowSteps = 30
+    return u
+}
+
+# Follow a live engine with a shadow engine that fills the cycle table (see viz.shadow). Not needed when
+# the host calls vizCycRecord(u.pn.cyc, sys) after each of its own engine steps.
+export function vizUiAttachEngine(u: ptr<VizUi>, live: ptr<EngSys>) -> void {
+    u.shadow = vizShadowNew(live, u.pn.cyc, 2.0)
+}
+
+# Apply one key press. Returns true when the key is one of the three.
+export function vizKeyPress(u: ptr<VizUi>, code: i32) -> bool {
+    if code == VIZK_P {
+        u.pn.visible = 1 - u.pn.visible
+    } elif code == VIZK_B {
+        u.gb.visible = 1 - u.gb.visible
+    } elif code == VIZK_K {
+        u.gb.mode = 1 - u.gb.mode
+    } else {
+        return false
+    }
+    return true
+}
+
+# Poll the window and apply the presses since the last call.
+export function vizKeysPoll(g: Gfx, u: ptr<VizUi>) -> void {
+    let mut now: i32 = 0
+    if gfx_key_down(g, VIZK_P) {
+        now = now | 1
+    }
+    if gfx_key_down(g, VIZK_B) {
+        now = now | 2
+    }
+    if gfx_key_down(g, VIZK_K) {
+        now = now | 4
+    }
+    let edges: i32 = now & (~u.mask)
+    u.mask = now
+    if (edges & 1) != 0 {
+        vizKeyPress(u, VIZK_P)
+    }
+    if (edges & 2) != 0 {
+        vizKeyPress(u, VIZK_B)
+    }
+    if (edges & 4) != 0 {
+        vizKeyPress(u, VIZK_K)
+    }
+}
+
+export function vizUiUpdate(u: ptr<VizUi>, s: ptr<VizState>, dt: f64) -> void {
+    vizGearUpdate(u.gb, s, dt)
+    vizPanelUpdate(u.pn, s, dt)
+    u.stepsLast = 0
+    if u.shadow != null and u.pn.visible != 0 and s.is_electric < 0.5 and dt > 0.0 {
+        let rpm: f64 = if s.rpm > 300.0 { s.rpm } else { 300.0 }
+        u.stepsLast = vizShadowAdvance(u.shadow, rpm, s.throttle, s.spark_adv_deg, s.fuel_cut < 0.5, u.shadowSteps)
+    }
+    let gt: f64 = if u.gb.visible != 0 { 1.0 } else { 0.0 }
+    let sd: f64 = if dt > 0.0 { hdMinF(dt, 0.05) } else { 0.016 }
+    u.gb.slide = u.gb.slide + (gt - u.gb.slide) * hdMinF(1.0, sd * 9.0)
+    if u.gb.slide < 0.002 and gt == 0.0 {
+        u.gb.slide = 0.0
+    }
+    if u.gb.slide > 0.998 and gt == 1.0 {
+        u.gb.slide = 1.0
+    }
+}
+
+# ---- layout ----------------------------------------------------------------------------------------
+
+# The HUD layout factor of a display in points.
+export function vizLayoutFactor(wDev: i32, hDev: i32, scale: f64) -> f64 {
+    let wp: f64 = (wDev as f64) / scale
+    let hp: f64 = (hDev as f64) / scale
+    return hdClampF(hdMinF(wp / 1440.0, hp / 900.0), 0.6, 4.0)
+}
+
+# A rectangle in HUD points, with the top left corner and size.
+export struct VizRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64
+}
+
+# Where the panel may go for each HUD layout, as a VizRect used as (right inset, top, 0, height): the
+# distance of its right edge from the right border, its top, and the height it may have. The panel is
+# scaled down when the height is shorter than its own. The values come from the placement of the HUD
+# widgets in docs/hud.md: the cockpit cluster starts at y 520, the race layout has its map at the top
+# right and its assist lights and pedals at the bottom right, so the panel moves left of them.
+function vizPanelBand(hudLayout: i32, hLayout: f64) -> VizRect {
+    let dy: f64 = hLayout - 900.0
+    if hudLayout == VIZ_LAYOUT_COCKPIT {
+        return VizRect { x: 12.0, y: 8.0, w: 0.0, h: 504.0 + dy }
+    }
+    if hudLayout == VIZ_LAYOUT_RACE {
+        return VizRect { x: 272.0, y: 204.0, w: 0.0, h: 520.0 + dy }
+    }
+    return VizRect { x: 12.0, y: 8.0, w: 0.0, h: 682.0 + dy }
+}
+
+# Place the gearbox and the panel for the display and the HUD layout. Fills px, py and k of both views
+# and the table switch of the gearbox. Call it once per frame, or after a resize or a layout change.
+export function vizUiLayout(u: ptr<VizUi>, d: ptr<HudDisplay>, hudLayout: i32) -> void {
+    let sc: f64 = d.scale
+    let k: f64 = vizLayoutFactor(d.w, d.h, sc)
+    let wL: f64 = ((d.w as f64) / sc) / k
+    let hL: f64 = ((d.h as f64) / sc) / k
+    # Keep B anchored in the upper-right corner. P moves below it while both views are open.
+    let band: VizRect = vizPanelBand(hudLayout, hL)
+    let mut panelTop: f64 = band.y
+    let mut panelHeight: f64 = band.h
+    if u.gb.visible != 0 or u.gb.slide > 0.01 {
+        panelTop = hdMaxF(panelTop, VIZ_GB_H + 20.0)
+        panelHeight = hL - panelTop - 8.0
+    }
+    if panelHeight < 0.0 {
+        panelHeight = 0.0
+    }
+    let kp: f64 = hdMinF(1.0, panelHeight / VIZ_PN_H)
+    let xL: f64 = wL - 12.0 - VIZ_PN_W * kp
+    u.pn.k = k * kp
+    u.pn.px = xL / kp
+    u.pn.py = panelTop / kp
+    # The gearbox view uses the available width and stays attached to the upper-right edge.
+    let avail: f64 = wL - 24.0
+    let mut kg: f64 = hdMinF(1.0, avail / VIZ_GB_W)
+    u.gb.w = VIZ_GB_W
+    u.gb.showTable = 1
+    if kg < 0.62 {
+        u.gb.w = 640.0
+        u.gb.showTable = 0
+        kg = hdClampF(avail / 640.0, 0.55, 1.0)
+    }
+    u.gb.k = k * kg
+    u.gb.px = (wL - 12.0 - u.gb.w * kg) / kg
+    u.gb.py = 8.0 / kg
+}
+
+# The rectangles the views occupy, in HUD points, with their slide complete.
+export function vizGearboxRect(u: ptr<VizUi>, kHud: f64) -> VizRect {
+    let kk: f64 = u.gb.k / kHud
+    return VizRect { x: u.gb.px * kk, y: u.gb.py * kk, w: u.gb.w * kk, h: VIZ_GB_H * kk }
+}
+
+export function vizPanelRect(u: ptr<VizUi>, kHud: f64) -> VizRect {
+    let kk: f64 = u.pn.k / kHud
+    return VizRect { x: u.pn.px * kk, y: u.pn.py * kk, w: VIZ_PN_W * kk, h: VIZ_PN_H * kk }
+}
+
+# Draw both views. Call it before hud_draw.
+export function vizUiDraw(d: ptr<HudDisplay>, s: ptr<VizState>, u: ptr<VizUi>) -> void {
+    vizDrawGearbox(d, s, u.gb)
+    vizDrawEnginePanel(d, s, u.pn)
+}

@@ -1,0 +1,50 @@
+# A rendered gauge image against a committed reference. The tachometer, the speedometer, the gear
+# box and the shift lights are drawn at scale 2 from fixed telemetry and the FNV-1a hash of the
+# pixels is compared with the value recorded when the reference image
+# tests/hud/reference/gauge.png was made. The image is written to build/hud_gauge.ppm on every
+# run. After a change of the look, review the new image and update the hash:
+#   flow run tests/hud/hud_test_gauge.flow ; python3 tools/hud_png.py build/hud_gauge.ppm tests/hud/reference/gauge.png
+# The hash depends on the C library sin and cos, and was made on arm64 macOS.
+
+import hud.draw { HudDisplay, hdNew, hdLayoutScale, hdClear }
+import hud.hud { hud_display_new }
+import hud.state { HudState, hudStateOf }
+import hud.telemetry { HudTelemetry, hudTelemetryNew }
+import hud.config { HudConfig, hudConfigNew }
+import hud.theme { hudThemeApply }
+import hud.update { hudUpdate }
+import hud.dials { hudTach, hudSpeed, hudGear, hudShiftLights }
+import hud.demo { hudDemoFill, HUD_DEMO_CORNER }
+import hud.image { hdWritePpm }
+import hud.testkit { hdtCheck, hdtFinish, hdtBuffer, hdtGuardsIntact, hdtHash, hdtNear }
+
+const REFERENCE_HASH: i64 = 1695872169
+
+function main() -> i32 {
+    let w: i32 = 960
+    let h: i32 = 400
+    let p: ptr<u8> = hdtBuffer(w, h)
+    let d: ptr<HudDisplay> = hud_display_new(p, w, h, 2.0)
+    let s: ptr<HudState> = hudStateOf(d)
+    let t: ptr<HudTelemetry> = hudTelemetryNew()
+    let c: ptr<HudConfig> = hudConfigNew()
+    hudDemoFill(t, HUD_DEMO_CORNER, 0.0)
+    hudThemeApply(s, c, t)
+    # let the needles settle on fixed values
+    for i in 0 to 120 step 1 {
+        t.time_s = (i as f64) / 60.0
+        hudUpdate(d, s, c, t)
+    }
+    hdClear(d, 0x0A0D11)
+    hdLayoutScale(d, 1.0)
+    hudTach(d, s, c, t, 100.0, 100.0, 88.0)
+    hudSpeed(d, s, c, t, 290.0, 100.0, 88.0)
+    hudGear(d, s, c, t, 425.0, 110.0, 56.0)
+    hudShiftLights(d, s, c, t, 425.0, 40.0, 100.0)
+    hdWritePpm("build/hud_gauge.ppm", p, w, h)
+    let hash: i64 = hdtHash(p, w, h)
+    println("gauge hash", hash)
+    hdtCheck(hdtGuardsIntact(p, w, h), "the gauges stay in the framebuffer")
+    hdtCheck(hash == REFERENCE_HASH, "the rendered gauge matches the reference image hash")
+    return hdtFinish("hud_test_gauge")
+}

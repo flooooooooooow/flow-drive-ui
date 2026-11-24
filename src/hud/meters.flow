@@ -1,0 +1,453 @@
+# @module hud.meters
+# Driver input and vehicle status instruments: pedal bars, assist lights, steering wheel graphic,
+# g-force meter, engine and electric drive status bars and the tire panel. Names carry a hud prefix.
+
+import hud.draw { HudDisplay, hdColor, hdGradient, hdRRect, hdRect, hdRectAA, hdLine, hdArc, hdCircle, hdPoly, hdTriangle, hdClampF, hdMinF, hdMaxF, hdAbsF, hdRoundI, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdText, hdTextWidth, hdNum, hdJoin, HD_FACE_REGULAR, HD_FACE_BOLD, HD_LEFT, HD_CENTER, HD_RIGHT, HD_BASE, HD_MID, HD_TOP }
+import hud.state { HudState, HUD_GHIST_N }
+import hud.config { HudConfig, HUD_FUEL_L100 }
+import hud.telemetry { HudTelemetry, hudHave, hudWheel, HUD_WHEEL_FZ, HUD_WHEEL_SURFACE, HUD_WHEEL_CARCASS, HUD_WHEEL_PRESSURE, HUD_WHEEL_BRAKE, HUD_WHEEL_UTIL, HUD_WHEEL_WEAR }
+import hud.theme { hudLabel, HL_THROTTLE, HL_BRAKE, HL_CLUTCH, HL_STEER, HL_LAT, HL_LONG, HL_COOLANT, HL_OIL, HL_INTAKE, HL_BOOST, HL_FUEL, HL_NOW, HL_AVG, HL_SOC, HL_POWER, HL_REGEN, HL_MOTOR, HL_PACK, HL_TIRES, HL_LOAD, HL_SLIP, HL_WEAR, HC_TEXT, HC_DIM, HC_FAINT, HC_ACCENT, HC_GOOD, HC_WARN, HC_BAD, HC_INFO, HC_THR, HC_BRK, HC_CLU, HC_EDGE, HC_GRID, HC_PANEL, HC_TIRE_COLD }
+import hud.ui { hudCol, hudRole, hudLerpRgb, hudDash, hudCaption, hudValue, hudPanel, hudBar, hudVBar, hudTireColor, hudDiscColor, hudTempOut, hudTempUnit, hudFuelOut, hudFuelUnit, HUD_PI, HUD_G }
+
+# ---- pedals and assists --------------------------------------------------------------------------
+
+# Clutch, brake and throttle bars, left to right, each h points tall.
+export function hudPedals(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, h: f64) -> void {
+    let bw: f64 = 16.0
+    let gap: f64 = 14.0
+    let names: array<i32, 3> = [HL_CLUTCH, HL_BRAKE, HL_THROTTLE]
+    let roles: array<i32, 3> = [HC_CLU, HC_BRK, HC_THR]
+    let vals: array<f64, 3> = [t.clutch, t.brake, t.throttle]
+    for i in 0 to 3 step 1 {
+        let bx: f64 = x + (i as f64) * (bw + gap)
+        let v: f64 = vals[i]
+        if hudHave(v) {
+            hudVBar(d, s, bx, y, bw, h, v, hudRole(s, roles[i]))
+        } else {
+            hudVBar(d, s, bx, y, bw, h, 0.0, hudRole(s, roles[i]))
+            hudCol(d, s, HC_DIM, 1.0)
+            hdText(d, bx + bw * 0.5, y + h * 0.5 + 4.0, "-", 11.0, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        }
+        hudCaption(d, s, bx + bw * 0.5, y + h + 14.0, hudLabel(s, names[i]), 9.5, HD_CENTER | HD_BASE)
+    }
+}
+
+function hudPill(d: ptr<HudDisplay>, s: ptr<HudState>, x: f64, y: f64, w: f64, h: f64, text: string, value: f64, role: i32) -> void {
+    if hudHave(value) and value >= 0.5 {
+        hdColor(d, hudRole(s, role), 0.22)
+        hdRRect(d, x, y, w, h, h * 0.5, 0.0)
+        hdColor(d, hudRole(s, role), 1.0)
+        hdRRect(d, x + 0.5, y + 0.5, w - 1.0, h - 1.0, h * 0.5, 1.0)
+        hdText(d, x + w * 0.5, y + h * 0.5, text, h * 0.5, HD_FACE_BOLD, HD_CENTER | HD_MID)
+    } else {
+        hudCol(d, s, HC_FAINT, 1.0)
+        hdRRect(d, x + 0.5, y + 0.5, w - 1.0, h - 1.0, h * 0.5, 1.0)
+        hdText(d, x + w * 0.5, y + h * 0.5, text, h * 0.5, HD_FACE_BOLD, HD_CENTER | HD_MID)
+    }
+}
+
+# Three lights for ABS, traction control and stability control: lit while the system acts.
+export function hudAssists(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64) -> void {
+    let pw: f64 = (w - 12.0) / 3.0
+    hudPill(d, s, x, y, pw, 20.0, "ABS", t.abs_active, HC_WARN)
+    hudPill(d, s, x + pw + 6.0, y, pw, 20.0, "TC", t.tc_active, HC_WARN)
+    hudPill(d, s, x + 2.0 * (pw + 6.0), y, pw, 20.0, "ESC", t.esc_active, HC_WARN)
+}
+
+# ---- steering ------------------------------------------------------------------------------------
+
+function hudSteerDraw(d: ptr<HudDisplay>, s: ptr<HudState>, cx: f64, cy: f64, r: f64, rot: f64) -> void {
+    hdColor(d, 0x0B0E12, 0.5)
+    hdCircle(d, cx, cy, r * 1.05)
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdArc(d, cx, cy, r * 0.86, 0.0, 6.283185307179586, r * 0.17, HD_CAP_BUTT)
+    # three spokes: left, right and down
+    let a: array<f64, 3> = [3.141592653589793, 0.0, 1.5707963267948966]
+    for i in 0 to 3 step 1 {
+        let ang: f64 = a[i] + rot
+        hdLine(d, cx, cy, cx + cos(ang) * r * 0.8, cy + sin(ang) * r * 0.8, r * 0.14, HD_CAP_BUTT)
+    }
+    hudCol(d, s, HC_EDGE, 1.0)
+    hdCircle(d, cx, cy, r * 0.24)
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdCircle(d, cx, cy, r * 0.19)
+    # the top mark shows the straight-ahead position
+    let top: f64 = -1.5707963267948966 + rot
+    hudCol(d, s, HC_ACCENT, 1.0)
+    hdLine(d, cx + cos(top) * r * 0.74, cy + sin(top) * r * 0.74, cx + cos(top) * r * 0.98, cy + sin(top) * r * 0.98, r * 0.09, HD_CAP_BUTT)
+}
+
+# The steering wheel seen from the driver, turned by the damped steering angle. Under it the angle
+# in degrees.
+export function hudSteering(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, r: f64) -> void {
+    if hudHave(t.steer_wheel_rad) {
+        # a left turn is positive and turns the wheel counter-clockwise on the screen
+        hudSteerDraw(d, s, cx, cy, r, -s.steerV)
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, cx, cy + r + 18.0, hdJoin(hdNum(s.steerV * 57.29577951308232, 0), "~"), 14.0, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+    } else {
+        hudSteerDraw(d, s, cx, cy, r, 0.0)
+        hudDash(d, s, cx, cy + r + 18.0, 14.0, HD_CENTER)
+    }
+}
+
+# ---- g-force meter -------------------------------------------------------------------------------
+
+# The friction circle. The dot moves toward the direction the car accelerates: left in a left turn,
+# up under power, down under braking. A trail of the last second fades behind it and a ring marks
+# the peak of the last few seconds.
+export function hudGMeter(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, r: f64, numbers: i32) -> void {
+    let gmax: f64 = 1.5
+    let sc: f64 = r * 0.9 / gmax
+    hdGradient(d, cx, cy - r, cx, cy + r, 0x1A2028, 0.9, 0x0A0C10, 0.9)
+    hdCircle(d, cx, cy, r)
+    hudCol(d, s, HC_EDGE, 1.0)
+    hdArc(d, cx, cy, r - 0.5, 0.0, 6.283185307179586, 1.0, HD_CAP_BUTT)
+    for k in 1 to 4 step 1 {
+        let gr: f64 = 0.5 * (k as f64)
+        if k == 2 {
+            hudCol(d, s, HC_DIM, 0.55)
+        } else {
+            hudCol(d, s, HC_GRID, 1.0)
+        }
+        hdArc(d, cx, cy, gr * sc, 0.0, 6.283185307179586, 1.0, HD_CAP_BUTT)
+    }
+    hudCol(d, s, HC_GRID, 1.0)
+    hdLine(d, cx - r * 0.95, cy, cx + r * 0.95, cy, 1.0, HD_CAP_BUTT)
+    hdLine(d, cx, cy - r * 0.95, cx, cy + r * 0.95, 1.0, HD_CAP_BUTT)
+    hudCaption(d, s, cx + 1.0 * sc + 3.0, cy - 3.0, "1.0", 8.0, HD_LEFT | HD_BASE)
+    let have: bool = hudHave(t.accel_lat_ms2) and hudHave(t.accel_long_ms2)
+    if have {
+        # trail, oldest first
+        let n: i32 = s.gCount
+        for k in 0 to n step 1 {
+            let idx: i32 = (s.gHead - n + k + 2 * HUD_GHIST_N) % HUD_GHIST_N
+            let gx: f64 = -s.gHist[2 * idx] / HUD_G
+            let gy: f64 = -s.gHist[2 * idx + 1] / HUD_G
+            let f: f64 = ((k + 1) as f64) / (n as f64)
+            hdColor(d, hudRole(s, HC_ACCENT), 0.08 + 0.4 * f * f)
+            hdCircle(d, cx + gx * sc, cy + gy * sc, r * (0.02 + 0.035 * f))
+        }
+        # peak marker
+        if s.peakMag > 0.15 {
+            hudCol(d, s, HC_WARN, 0.9)
+            hdArc(d, cx + s.peakX * sc, cy + s.peakY * sc, r * 0.07, 0.0, 6.283185307179586, 1.6, HD_CAP_BUTT)
+        }
+        let px: f64 = cx - t.accel_lat_ms2 / HUD_G * sc
+        let py: f64 = cy - t.accel_long_ms2 / HUD_G * sc
+        hudCol(d, s, HC_ACCENT, 0.25)
+        hdCircle(d, px, py, r * 0.13)
+        hudCol(d, s, HC_ACCENT, 1.0)
+        hdCircle(d, px, py, r * 0.075)
+        hdColor(d, 0xFFFFFF, 0.9)
+        hdCircle(d, px, py, r * 0.03)
+    }
+    # numbers: 0 none, 1 labels beside the values, 2 values only with small labels above
+    if numbers == 0 {
+        return
+    }
+    let latLabel: string = hudLabel(s, HL_LAT)
+    let longLabel: string = hudLabel(s, HL_LONG)
+    if numbers == 2 {
+        let ly: f64 = cy + r + 12.0
+        hudCaption(d, s, cx - r * 0.8, ly, latLabel, 7.5, HD_CENTER | HD_BASE)
+        hudCaption(d, s, cx + r * 0.8, ly, longLabel, 7.5, HD_CENTER | HD_BASE)
+        if hudHave(t.accel_lat_ms2) {
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, cx - r * 0.8, ly + 12.0, hdNum(t.accel_lat_ms2 / HUD_G, 2), 10.5, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, cx - r * 0.8, ly + 12.0, 10.5, HD_CENTER)
+        }
+        if hudHave(t.accel_long_ms2) {
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, cx + r * 0.8, ly + 12.0, hdNum(t.accel_long_ms2 / HUD_G, 2), 10.5, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, cx + r * 0.8, ly + 12.0, 10.5, HD_CENTER)
+        }
+        return
+    }
+    let ly: f64 = cy + r + 16.0
+    hudCaption(d, s, cx - r * 0.95, ly, latLabel, 9.5, HD_LEFT | HD_BASE)
+    hudCaption(d, s, cx + r * 0.1, ly, longLabel, 9.5, HD_LEFT | HD_BASE)
+    let lx: f64 = cx - r * 0.95 + hdTextWidth(latLabel, 9.5, HD_FACE_REGULAR) + 5.0
+    let gx2: f64 = cx + r * 0.1 + hdTextWidth(longLabel, 9.5, HD_FACE_REGULAR) + 5.0
+    if hudHave(t.accel_lat_ms2) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, lx, ly, hdNum(t.accel_lat_ms2 / HUD_G, 2), 12.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, lx, ly, 12.0, HD_LEFT)
+    }
+    if hudHave(t.accel_long_ms2) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, gx2, ly, hdNum(t.accel_long_ms2 / HUD_G, 2), 12.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, gx2, ly, 12.0, HD_LEFT)
+    }
+}
+
+# ---- engine and electric drive status ------------------------------------------------------------
+
+export function hudIsElectric(t: ptr<HudTelemetry>) -> bool {
+    if hudHave(t.is_electric) {
+        return t.is_electric >= 0.5
+    }
+    return hudHave(t.soc) and not hudHave(t.fuel_level)
+}
+
+# One row: a caption, a bar and a value. frac is 0 to 1, NaN means not available.
+function hudRow(d: ptr<HudDisplay>, s: ptr<HudState>, x: f64, y: f64, w: f64, caption: string, frac: f64, text: string, role: i32, mark: f64) -> void {
+    hudCaption(d, s, x, y + 9.0, caption, 10.0, HD_LEFT | HD_BASE)
+    let bx: f64 = x + 74.0
+    let bw: f64 = w - 74.0 - 66.0
+    if hudHave(frac) {
+        hudBar(d, s, bx, y + 2.0, bw, 7.0, frac, hudRole(s, role), mark, -1.0)
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x + w, y + 10.0, text, 12.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudBar(d, s, bx, y + 2.0, bw, 7.0, 0.0, hudRole(s, role), -1.0, -1.0)
+        hudDash(d, s, x + w, y + 10.0, 12.0, HD_RIGHT)
+    }
+}
+
+function hudTempRow(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, x: f64, y: f64, w: f64, caption: string, v: f64, lo: f64, hi: f64, warn: f64) -> void {
+    if not hudHave(v) {
+        hudRow(d, s, x, y, w, caption, 0.0 / 0.0, "", HC_INFO, -1.0)
+        return
+    }
+    let mut role: i32 = HC_INFO
+    if v >= warn {
+        role = HC_BAD
+    } elif v >= lo + (hi - lo) * 0.45 {
+        role = HC_GOOD
+    }
+    hudRow(d, s, x, y, w, caption, (v - lo) / (hi - lo), hdJoin(hdNum(hudTempOut(c, v), 0), hudTempUnit(c)), role, (warn - lo) / (hi - lo))
+}
+
+# The average fuel use in litres per 100 km, or NaN when there is not enough distance yet.
+export function hudAvgL100(s: ptr<HudState>) -> f64 {
+    if s.distM < 80.0 or s.fuelKg <= 0.0 {
+        return 0.0 / 0.0
+    }
+    return (s.fuelKg / 0.745) / (s.distM / 1000.0) * 100.0
+}
+
+# Instantaneous fuel use in litres per 100 km, or NaN when stopped or not available.
+export function hudNowL100(t: ptr<HudTelemetry>) -> f64 {
+    if not hudHave(t.fuel_rate_kgs) or not hudHave(t.speed_ms) or t.speed_ms < 5.0 {
+        return 0.0 / 0.0
+    }
+    return (t.fuel_rate_kgs / 0.745) / (t.speed_ms / 1000.0) * 100.0
+}
+
+# Engine status for a combustion car, or battery status for an electric one. Rows are 24 points
+# apart. Returns the height used.
+export function hudEngine(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, pitch: f64) -> f64 {
+    if hudIsElectric(t) {
+        hudRow(d, s, x, y, w, hudLabel(s, HL_SOC), t.soc, hdJoin(hdNum(t.soc * 100.0, 0), "%"), HC_GOOD, 0.2)
+        # power: a bar from a zero mark, regeneration to the left of it
+        hudCaption(d, s, x, y + pitch + 9.0, hudLabel(s, HL_POWER), 10.0, HD_LEFT | HD_BASE)
+        let bx: f64 = x + 74.0
+        let bw: f64 = w - 74.0 - 66.0
+        hudCol(d, s, HC_FAINT, 1.0)
+        hdRRect(d, bx, y + pitch + 2.0, bw, 7.0, 3.5, 0.0)
+        if hudHave(t.battery_power_w) {
+            let kw: f64 = t.battery_power_w / 1000.0
+            let mid: f64 = bx + bw * 0.3333
+            if kw >= 0.0 {
+                hudCol(d, s, HC_ACCENT, 1.0)
+                hdRectAA(d, mid, y + pitch + 2.0, hdMinF(kw / 200.0, 1.0) * bw * 0.6667, 7.0)
+            } else {
+                hudCol(d, s, HC_GOOD, 1.0)
+                let g: f64 = hdMinF(-kw / 100.0, 1.0) * bw * 0.3333
+                hdRectAA(d, mid - g, y + pitch + 2.0, g, 7.0)
+            }
+            hudCol(d, s, HC_TEXT, 0.9)
+            hdRect(d, mid - 0.5, y + pitch - 1.0, 1.0, 13.0)
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, x + w, y + pitch + 10.0, hdJoin(hdNum(kw, 0), " kW"), 12.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+            if kw < -0.5 {
+                hudCol(d, s, HC_GOOD, 1.0)
+                hdText(d, bx + bw * 0.3333 - 6.0, y + pitch + 21.0, hudLabel(s, HL_REGEN), 8.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+            }
+        } else {
+            hudDash(d, s, x + w, y + pitch + 10.0, 12.0, HD_RIGHT)
+        }
+        hudTempRow(d, s, c, x, y + 2.0 * pitch, w, hudLabel(s, HL_MOTOR), t.motor_temp_c, 20.0, 160.0, 130.0)
+        hudTempRow(d, s, c, x, y + 3.0 * pitch, w, hudLabel(s, HL_PACK), t.pack_temp_c, 10.0, 70.0, 55.0)
+        return 4.0 * pitch
+    }
+    hudTempRow(d, s, c, x, y, w, hudLabel(s, HL_COOLANT), t.coolant_c, 40.0, 130.0, 108.0)
+    hudTempRow(d, s, c, x, y + pitch, w, hudLabel(s, HL_OIL), t.oil_c, 40.0, 160.0, 140.0)
+    hudTempRow(d, s, c, x, y + 2.0 * pitch, w, hudLabel(s, HL_INTAKE), t.intake_c, 0.0, 80.0, 65.0)
+    if hudHave(t.boost_kpa) {
+        hudRow(d, s, x, y + 3.0 * pitch, w, hudLabel(s, HL_BOOST), (t.boost_kpa + 100.0) / 300.0, hdJoin(hdNum(t.boost_kpa, 0), " kPa"), HC_ACCENT, 1.0 / 3.0)
+    } else {
+        hudRow(d, s, x, y + 3.0 * pitch, w, hudLabel(s, HL_BOOST), 0.0 / 0.0, "", HC_ACCENT, -1.0)
+    }
+    let mut frole: i32 = HC_GOOD
+    if hudHave(t.fuel_level) and t.fuel_level < 0.15 {
+        frole = HC_BAD
+    }
+    hudRow(d, s, x, y + 4.0 * pitch, w, hudLabel(s, HL_FUEL), t.fuel_level, hdJoin(hdNum(t.fuel_level * 100.0, 0), "%"), frole, 0.15)
+    return 5.0 * pitch
+}
+
+# Fuel use now and on average, two small blocks side by side.
+export function hudConsumption(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64) -> void {
+    let now: f64 = hudNowL100(t)
+    let avg: f64 = hudAvgL100(s)
+    hudCaption(d, s, x, y + 10.0, hudLabel(s, HL_NOW), 10.0, HD_LEFT | HD_BASE)
+    hudCaption(d, s, x + w * 0.5, y + 10.0, hudLabel(s, HL_AVG), 10.0, HD_LEFT | HD_BASE)
+    if hudHave(now) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x, y + 32.0, hdNum(hudFuelOut(c, now), 1), 17.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, x, y + 32.0, 17.0, HD_LEFT)
+    }
+    if hudHave(avg) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x + w * 0.5, y + 32.0, hdNum(hudFuelOut(c, avg), 1), 17.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w * 0.5, y + 32.0, 17.0, HD_LEFT)
+    }
+    hudCaption(d, s, x, y + 46.0, hudFuelUnit(s, c), 9.5, HD_LEFT | HD_BASE)
+}
+
+# ---- tires ---------------------------------------------------------------------------------------
+
+# One tire drawn in a box of tw by th with its top left at (tx, ty). The tire is coloured by its
+# surface temperature, with a load bar on the outside, a grip use bar below, a wear bar above and a
+# glowing brake disc on the inside. left says which side of the car the tire is on.
+export function hudTireOne(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, i: i32, tx: f64, ty: f64, tw: f64, th: f64, left: bool, showText: bool) -> void {
+    let surf: f64 = hudWheel(t, HUD_WHEEL_SURFACE, i)
+    let carc: f64 = hudWheel(t, HUD_WHEEL_CARCASS, i)
+    let fz: f64 = hudWheel(t, HUD_WHEEL_FZ, i)
+    let util: f64 = hudWheel(t, HUD_WHEEL_UTIL, i)
+    let wear: f64 = hudWheel(t, HUD_WHEEL_WEAR, i)
+    let brk: f64 = hudWheel(t, HUD_WHEEL_BRAKE, i)
+    let dr: f64 = hdMinF(5.5, tw * 0.28)
+    # brake disc glow on the inner side
+    let mut dx: f64 = tx - dr - 3.5
+    if left {
+        dx = tx + tw + dr + 3.5
+    }
+    let dy: f64 = ty + th * 0.5
+    if hudHave(brk) {
+        let dc: i32 = hudDiscColor(brk)
+        hdColor(d, dc, 0.18)
+        hdCircle(d, dx, dy, dr * 2.0)
+        hdColor(d, dc, 0.35)
+        hdCircle(d, dx, dy, dr * 1.45)
+        hdColor(d, dc, 1.0)
+        hdCircle(d, dx, dy, dr)
+    } else {
+        hudCol(d, s, HC_FAINT, 1.0)
+        hdCircle(d, dx, dy, dr)
+    }
+    # tire
+    if hudHave(surf) {
+        hdColor(d, hudTireColor(s, surf), 1.0)
+    } else {
+        hudCol(d, s, HC_EDGE, 1.0)
+    }
+    hdRRect(d, tx, ty, tw, th, 5.0, 0.0)
+    if hudHave(carc) {
+        hdColor(d, hudTireColor(s, carc), 0.9)
+        hdRRect(d, tx + tw * 0.28, ty + th * 0.18, tw * 0.44, th * 0.64, 3.0, 0.0)
+    }
+    hdColor(d, 0x000000, 0.28)
+    hdRRect(d, tx + tw * 0.28, ty + th * 0.18, tw * 0.44, th * 0.64, 3.0, 1.0)
+    # load bar on the outside
+    let mut outX: f64 = tx + tw + 5.0
+    if left {
+        outX = tx - 10.0
+    }
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdRRect(d, outX, ty, 5.0, th, 2.0, 0.0)
+    if hudHave(fz) {
+        hudCol(d, s, HC_INFO, 1.0)
+        let lh: f64 = hdMaxF(hdClampF(fz / s.fzMax, 0.0, 1.0) * th, 3.0)
+        hdRRect(d, outX, ty + th - lh, 5.0, lh, 2.0, 0.0)
+    }
+    # grip use bar below the tire
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdRRect(d, tx, ty + th + 4.0, tw, 4.0, 2.0, 0.0)
+    if hudHave(util) {
+        let u: f64 = hdClampF(util, 0.0, 1.2)
+        let mut col: i32 = hudLerpRgb(hudRole(s, HC_GOOD), hudRole(s, HC_WARN), u / 0.8)
+        if u > 0.8 {
+            col = hudLerpRgb(hudRole(s, HC_WARN), hudRole(s, HC_BAD), (u - 0.8) / 0.3)
+        }
+        hdColor(d, col, 1.0)
+        hdRRect(d, tx, ty + th + 4.0, hdMaxF(tw * u / 1.2, 3.0), 4.0, 2.0, 0.0)
+    }
+    # wear bar above the tire: the length is the tread left
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdRect(d, tx + 2.0, ty - 5.0, tw - 4.0, 2.0)
+    if hudHave(wear) {
+        let remain: f64 = hdClampF(1.0 - wear, 0.0, 1.0)
+        if remain > 0.35 {
+            hudCol(d, s, HC_DIM, 1.0)
+        } else {
+            hudCol(d, s, HC_WARN, 1.0)
+        }
+        hdRect(d, tx + 2.0, ty - 5.0, (tw - 4.0) * remain, 2.0)
+    }
+    # temperature
+    if showText {
+        if hudHave(surf) {
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, tx + tw * 0.5, ty + th + 22.0, hdJoin(hdNum(hudTempOut(c, surf), 0), "~"), 11.0, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, tx + tw * 0.5, ty + th + 22.0, 11.0, HD_CENTER)
+        }
+    }
+}
+
+# The tire panel: four tires on a car outline.
+export function hudTires(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hudPanel(d, s, c, x, y, w, h, 10.0)
+    hudCaption(d, s, x + 12.0, y + 18.0, hudLabel(s, HL_TIRES), 10.5, HD_LEFT | HD_BASE)
+    let tw: f64 = w * 0.2
+    let th: f64 = h * 0.27
+    let cxm: f64 = x + w * 0.5
+    let top: f64 = y + h * 0.17
+    let bot: f64 = y + h * 0.6
+    hudCol(d, s, HC_EDGE, 1.0)
+    hdRRect(d, cxm - w * 0.14, top + th * 0.2, w * 0.28, bot + th * 0.8 - top - th * 0.2, w * 0.1, 1.2)
+    hdLine(d, cxm - w * 0.14, top + th * 0.5, cxm + w * 0.14, top + th * 0.5, 1.2, HD_CAP_BUTT)
+    hdLine(d, cxm - w * 0.14, bot + th * 0.5, cxm + w * 0.14, bot + th * 0.5, 1.2, HD_CAP_BUTT)
+    for i in 0 to 4 step 1 {
+        let left: bool = i % 2 == 0
+        let mut tx: f64 = x + w * 0.5 + w * 0.27 - tw * 0.5
+        if left {
+            tx = x + w * 0.5 - w * 0.27 - tw * 0.5
+        }
+        let mut ty: f64 = bot
+        if i < 2 {
+            ty = top
+        }
+        hudTireOne(d, s, c, t, i, tx, ty, tw, th, left, true)
+    }
+}
+
+# The four tires in a row, front left to rear right, for a wide and short area.
+export function hudTiresRow(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, h: f64) -> void {
+    let tw: f64 = hdMinF(w * 0.13, 30.0)
+    let th: f64 = h - 36.0
+    let step: f64 = w / 4.0
+    let names: array<string, 4> = ["FL", "FR", "RL", "RR"]
+    for i in 0 to 4 step 1 {
+        let cx: f64 = x + step * (i as f64 + 0.5)
+        hudTireOne(d, s, c, t, i, cx - tw * 0.5, y + 6.0, tw, th, i % 2 == 0, false)
+        let surf: f64 = hudWheel(t, HUD_WHEEL_SURFACE, i)
+        hudCaption(d, s, cx - tw * 0.5 - 12.0, y + 6.0 + th + 22.0, names[i], 9.0, HD_LEFT | HD_BASE)
+        if hudHave(surf) {
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, cx + 14.0, y + 6.0 + th + 22.0, hdJoin(hdNum(hudTempOut(c, surf), 0), "~"), 11.0, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, cx + 14.0, y + 6.0 + th + 22.0, 11.0, HD_CENTER)
+        }
+    }
+}

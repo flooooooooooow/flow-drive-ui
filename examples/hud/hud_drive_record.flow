@@ -1,0 +1,158 @@
+# The HUD over a scripted drive of the standalone vehicle model: a road-following driver launches
+# the car, shifts through the gears, takes the corners, brakes and laps the closed track of the drive
+# example. The telemetry comes from the vehicle session through hud_fill_from_session. The scene
+# behind the HUD is drawn from the pose of the car by hud.backdrop.
+#
+# Headless recording (scale 1 is 1440 x 900 pixels, scale 2 is 2880 x 1800), one GIF per layout:
+#   FLOW_GFX_RECORD_SCALE=1 flow record examples/hud/hud_drive_record.flow --frames 240 --skip 4 --keys 1-3:18 --out build/hud_rec --gif docs/media/hud/cockpit.gif --width 720
+# Keys 1 to 5 choose the layout (see hud.keys). Environment: HUD_FF fast-forwards that many frames
+# before the first one is shown, HUD_STILLS=dir writes a PPM still of every frame listed in
+# HUD_STILL_FRAMES (comma separated, counted after the fast-forward).
+# tools/run_hud_record.sh runs the whole set.
+
+import "stdlib/gfx.flow"
+import vehicle.vmath { Vec3d, vec, qrotate, absd }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, vehicleStep, forwardSpeed }
+import vehicle.autopilot { Autopilot, AutopilotResult, autopilotInit, autopilotStep }
+import vehicle.drivesession { DriveSession, DRIVE_DT, sessionNew, lapUpdate, replaySteps, wheelbase }
+import vehicle.driver { Path, pathNearest }
+import hud.draw { HudDisplay }
+import hud.hud { hud_display_new, hud_draw }
+import hud.state { HudState, hudStateOf }
+import hud.telemetry { HudTelemetry, hudTelemetryNew }
+import hud.config { HudConfig, hudConfigNew }
+import hud.keys { HudKeys, hudKeysPoll }
+import hud.adapt_vehicle { hud_fill_from_session }
+import hud.adapt_world { hud_track_from_path }
+import hud.backdrop { hudBackdrop }
+import hud.demo_app { HudDemoApp, hudDemoAppNew, hudDemoAppStep, hudDemoAppFill }
+import hud.image { hdWritePpm }
+import hud.text { hdNumPad, hdJoin }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function getenv(name: string) -> ptr<u8>
+    function atoi(s: ptr<u8>) -> i32
+    function clock_gettime_nsec_np(clk: i32) -> i64
+}
+
+function envInt(name: string, fallback: i32) -> i32 {
+    let v: ptr<u8> = getenv(name)
+    if v == null {
+        return fallback
+    }
+    return atoi(v)
+}
+
+# True when the frame is in the comma separated list HUD_STILL_FRAMES.
+function wantStill(frame: i32) -> bool {
+    let v: ptr<u8> = getenv("HUD_STILL_FRAMES")
+    if v == null {
+        return false
+    }
+    let mut i: i32 = 0
+    let mut cur: i32 = 0
+    let mut have: bool = false
+    while true {
+        let ch: i32 = v[i] as i32
+        if ch >= 48 and ch <= 57 {
+            cur = cur * 10 + (ch - 48)
+            have = true
+        } else {
+            if have and cur == frame {
+                return true
+            }
+            cur = 0
+            have = false
+            if ch == 0 {
+                break
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+function main() -> i32 {
+    let g: Gfx = gfx_open_hidpi(1440, 900, "HUD drive", 0)
+    let m: GfxMetrics = gfx_metrics(g)
+    let w: i32 = m.width
+    let h: i32 = m.height
+    let pixels: ptr<u8> = calloc((w * h * 3) as i64, 1) as ptr<u8>
+    let d: ptr<HudDisplay> = hud_display_new(pixels, w, h, m.scale)
+    let s: ptr<HudState> = hudStateOf(d)
+    let t: ptr<HudTelemetry> = hudTelemetryNew()
+    let c: ptr<HudConfig> = hudConfigNew()
+    let keys: ptr<HudKeys> = calloc(1, sizeof<HudKeys>()) as ptr<HudKeys>
+    let app: ptr<HudDemoApp> = hudDemoAppNew()
+    let mut ss: DriveSession = sessionNew(false)
+    let path: Path = ss.path
+    hud_track_from_path(s, path)
+    let mut ap: Autopilot = autopilotInit(path, ss.state.position.x, ss.state.position.z)
+    let ff: i32 = envInt("HUD_FF", 0)
+    let stills: ptr<u8> = getenv("HUD_STILLS")
+    let mut frame: i32 = 0
+    let mut shown: i32 = 0
+    let total: i32 = ff + 100000
+    let mut lastMs: f64 = 0.0
+    let mut prevLap: i32 = 1
+    while frame < total {
+        if frame >= ff {
+            if !gfx_frame_pump(g) {
+                break
+            }
+            hudKeysPoll(g, keys, c)
+        }
+        let t0: i64 = clock_gettime_nsec_np(8)
+        let steps: i32 = replaySteps(frame)
+        let mut s2: VehicleState = ss.state
+        let mut inputs: VehicleInputs = ss.inputs
+        let mut diag: StepDiag = ss.diag
+        for k in 0 to steps step 1 {
+            let r: AutopilotResult = autopilotStep(ap, s2, ss.car, path, 1.0, 20.0, DRIVE_DT)
+            ap = r.autopilot
+            inputs = r.inputs
+            let res: StepResult = vehicleStep(s2, ss.car, inputs, ss.terrain, DRIVE_DT)
+            s2 = res.state
+            diag = res.diag
+        }
+        ss.state = s2
+        ss.inputs = inputs
+        ss.diag = diag
+        ss.time = ss.time + (steps as f64) * DRIVE_DT
+        ss.near = pathNearest(path, s2.position.x, s2.position.z, ss.near, 12)
+        ss.lap = lapUpdate(ss.lap, ss.near, path.count, (steps as f64) * DRIVE_DT)
+        let t1: i64 = clock_gettime_nsec_np(8)
+        hud_fill_from_session(t, ss)
+        if (t.lap as i32) != prevLap {
+            println("lap", prevLap, "completed in", ss.lap.last, "s at frame", frame)
+            prevLap = t.lap as i32
+        }
+        hudDemoAppStep(app, t, (steps as f64) * DRIVE_DT)
+        hudDemoAppFill(app, t)
+        t.physics_ms = ((t1 - t0) as f64) / 1000000.0
+        t.frame_ms = lastMs
+        t.draw_distance_m = 1200.0
+        if frame >= ff {
+            let q: Vec3d = qrotate(s2.orientation, vec(1.0, 0.0, 0.0))
+            hudBackdrop(d, path, s2.position.x, s2.position.z, t.heading_rad, 4.5, ss.time)
+            hud_draw(d, t, c)
+            if stills != null and wantStill(frame - ff) {
+                let name: string = hdJoin(hdJoin(stills as string, hdNumPad((frame - ff) as f64, 5)), ".ppm")
+                hdWritePpm(name, pixels, w, h)
+            }
+            gfx_blit_rgb(g, 0, 0, w, h, pixels)
+            gfx_present(g)
+            shown = shown + 1
+        } else {
+            # fast forward: keep the HUD state warm without drawing a scene
+            if frame + 400 >= ff {
+                hud_draw(d, t, c)
+            }
+        }
+        lastMs = ((clock_gettime_nsec_np(8) - t0) as f64) / 1000000.0
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

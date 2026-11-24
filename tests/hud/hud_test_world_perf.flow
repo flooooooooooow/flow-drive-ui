@@ -1,0 +1,42 @@
+# The last detailed profiler slot must survive updates and reset.
+import hud.world_perf { wpfReset, wpfPush, wpfDetail, wpfDetailMs, wpfRecordWorstFrame, wpfWorstFrameMs, wpfWorstDetailMs, wpfDetailName, wpfToggleFlow, wpfFitScale, WPF_DETAILS }
+
+function main() -> i32 {
+    wpfReset()
+    if WPF_DETAILS != 44 {
+        println("FAIL profiler detail count")
+        return 1
+    }
+    wpfDetail(43, 3.25)
+    if wpfDetailMs(43) != 3.25 {
+        println("FAIL final profiler slot write")
+        return 1
+    }
+    wpfPush(4.0)
+    wpfRecordWorstFrame()
+    if wpfWorstFrameMs() != 4.0 or wpfWorstDetailMs(43) != 3.25 or wpfDetailName(43) != "METAL WATER CPU" {
+        println("FAIL worst frame captures raw profiler stages and their names")
+        return 1
+    }
+    wpfDetail(0, 9.0)
+    wpfPush(3.0)
+    wpfRecordWorstFrame()
+    if wpfWorstFrameMs() != 4.0 or wpfWorstDetailMs(0) != 0.0 {
+        println("FAIL smaller frame replaced the worst frame detail snapshot")
+        return 1
+    }
+    wpfReset()
+    if wpfDetailMs(43) != 0.0 or wpfWorstFrameMs() != 0.0 or wpfWorstDetailMs(43) != 0.0 {
+        println("FAIL profiler detail and worst frame reset")
+        return 1
+    }
+    wpfToggleFlow()
+    let fit: f64 = wpfFitScale(2.0, 1000, 1688)
+    let panelHeight: f64 = 20.0 + 19.0 + 25.0 * 44.0 + 3.0 * 43.0 + 16.0
+    if panelHeight * fit > 1688.0 {
+        println("FAIL profiler flow panel fit")
+        return 1
+    }
+    println("PASS hud_test_world_perf")
+    return 0
+}

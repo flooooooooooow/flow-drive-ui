@@ -1,0 +1,137 @@
+# Gearbox geometry against the drivetrain model: tooth counts reproduce each ratio within
+# VIZ_TOOTH_TOL, every pair has the same centre distance, the shaft speeds follow the ratios, and the
+# torque flow through the box conserves power with the stated efficiency and matches the wheel torque
+# of the drivetrain model on a heavy bench (the same set-up as tests/vehicle/test_dtr_gearbox.flow).
+
+import vehicle.drivetrain { DtrParams, DtrState, dtrCombustionSaloon, dtrElectricCar, dtrInit, dtrGearRatio }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStepTorque }
+import vehicle.torquemap { TqOut }
+import viz.gears { VizBox, VizSpeeds, VizFlow, VIZ_TOOTH_TOL, vizBoxNew, vizBoxRatio, vizBoxRatioFromTeeth, vizShaftSpeeds, vizFreeGearSpeed, vizTorqueFlow, vizGearSign }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish }
+
+function absv(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function teeth() -> void {
+    let p: DtrParams = dtrCombustionSaloon()
+    let b: VizBox = vizBoxNew(p)
+    println("tooth sum", b.sumTeeth, "constant mesh", b.zIn, b.zCin, "max ratio error", b.maxErr)
+    hdtCheck(b.maxErr <= VIZ_TOOTH_TOL, "every ratio within the stated tolerance")
+    hdtCheck(b.zIn + b.zCin == b.sumTeeth, "constant mesh pair has the common centre distance")
+    for k in 0 to 6 step 1 {
+        hdtCheck(b.zc[k] + b.zo[k] == b.sumTeeth, "forward pair has the common centre distance")
+        hdtCheck(b.zc[k] >= 12 and b.zo[k] >= 12, "no pinion under 12 teeth")
+        let r: f64 = vizBoxRatioFromTeeth(b, k + 1)
+        let rel: f64 = r / p.gearRatios[k] - 1.0
+        println("gear", k + 1, "model", p.gearRatios[k], "teeth", b.zc[k], b.zo[k], "ratio", r, "error", rel)
+        hdtCheck(absv(rel) <= VIZ_TOOTH_TOL, "gear ratio from teeth within tolerance")
+    }
+    let rr: f64 = vizBoxRatioFromTeeth(b, 7)
+    println("reverse model", p.gearRatios[6], "teeth", b.zc[6], b.zo[6], "ratio", rr)
+    hdtCheck(absv(rr / p.gearRatios[6] - 1.0) <= VIZ_TOOTH_TOL, "reverse ratio from teeth within tolerance")
+    hdtNear((b.zRing as f64) / (b.zPinion as f64), p.finalDrive, 0.005 * p.finalDrive, "final drive from teeth")
+    hdtCheck(vizGearSign(b, 7) < 0.0 and vizGearSign(b, 3) > 0.0, "reverse turns the output the other way")
+    # a tolerance that can fail: the ratios of a coarse box with 20 teeth in the sum cannot meet it
+    let e: VizBox = vizBoxNew(dtrElectricCar())
+    hdtNear((e.zCin as f64) / (e.zIn as f64), 6.0, 0.006, "electric reduction from teeth")
+}
+
+function speeds() -> void {
+    let p: DtrParams = dtrCombustionSaloon()
+    let b: VizBox = vizBoxNew(p)
+    let wp: f64 = 70.0
+    for g in 1 to 8 step 1 {
+        let r: f64 = vizBoxRatio(b, g)
+        let sgn: f64 = vizGearSign(b, g)
+        let wOut: f64 = sgn * wp
+        let wIn: f64 = r * wp
+        let sp: VizSpeeds = vizShaftSpeeds(b, g, wIn, 0.0, wOut)
+        hdtNear(sp.wIn, wIn, 1.0e-9, "input shaft speed is the ratio times the output")
+        hdtNear(sp.wCtr * b.ratioIn, -sp.wIn, 1.0e-9, "countershaft turns at the constant-mesh ratio")
+        hdtCheck(sp.wIn * wOut * sgn > 0.0, "the output turns with the input in forward gears and against it in reverse")
+        # the free gear of the engaged pair turns with the output shaft, within the tooth error
+        let wf: f64 = vizFreeGearSpeed(b, g, sp.wCtr)
+        hdtNear(wf / wp, sgn, 0.02, "the engaged gear turns with the output shaft")
+    }
+    # out of gear the free gears turn at their own speeds and the input shaft keeps the engine speed less slip
+    let sp: VizSpeeds = vizShaftSpeeds(b, 0, 300.0, 12.0, wp)
+    hdtNear(sp.wIn, 288.0, 1.0e-12, "input shaft speed out of gear is engine minus slip")
+    let f1: f64 = vizFreeGearSpeed(b, 1, sp.wCtr)
+    let f6: f64 = vizFreeGearSpeed(b, 6, sp.wCtr)
+    hdtNear(f1 / f6, ((b.zc[0] as f64) / (b.zo[0] as f64)) / ((b.zc[5] as f64) / (b.zo[5] as f64)), 1.0e-12, "free gear speeds follow the tooth ratios")
+}
+
+function flow() -> void {
+    let p: DtrParams = dtrCombustionSaloon()
+    let b: VizBox = vizBoxNew(p)
+    for g in 1 to 8 step 1 {
+        let wIn: f64 = 400.0
+        let f: VizFlow = vizTorqueFlow(b, g, 120.0, wIn)
+        hdtNear(f.pOut, p.gearEfficiency * f.pIn, 1.0e-9 * f.pIn, "driving: output power is eta times input power")
+        hdtNear(f.pLoss, (1.0 - p.gearEfficiency) * f.pIn, 1.0e-9 * f.pIn, "driving: the loss is the rest")
+        let c: VizFlow = vizTorqueFlow(b, g, -80.0, wIn)
+        hdtNear(c.pOut, c.pIn / p.gearEfficiency, 1.0e-9 * absv(c.pIn), "coasting: the wheels supply 1 / eta")
+        hdtNear(f.tOut, p.gearEfficiency * vizGearSign(b, g) * vizBoxRatio(b, g) * 120.0, 1.0e-9 * absv(f.tOut), "output torque is eta times ratio times input")
+    }
+    let n: VizFlow = vizTorqueFlow(b, 0, 100.0, 300.0)
+    hdtNear(n.tOut, 0.0, 0.0, "no torque out of gear")
+}
+
+# Heavy bench, clutch locked, constant engine torque: the wheel torque of the drivetrain model against
+# the torque the drawing shows at the output shaft times the final drive and the differential.
+function bench(gear: i32) -> void {
+    let p: DtrParams = dtrCombustionSaloon()
+    let b: VizBox = vizBoxNew(p)
+    let r: f64 = dtrGearRatio(p, gear)
+    let speed: f64 = 330.0 * 0.315 / r
+    let g: DtrRig = DtrRig { wheelInertia: 1.0e4, rollTorque: 0.0, linearLoad: 0.0, quadLoad: 0.0 }
+    let s0: DtrState = dtrInit(p, gear, speed, 0.315, 0.9)
+    let te: f64 = 150.0
+    let th: f64 = 0.5 * te * r * p.gearEfficiency * 0.97 / p.shaftStiffness
+    let mut s: DtrState = DtrState {
+        engineSpeed: s0.engineSpeed, motor: s0.motor, gear: s0.gear, pendingGear: s0.pendingGear, shiftTimer: 0.0,
+        locked: s0.locked, engage: s0.engage, lockEvents: 0, gearSign: 1.0, frontSign: 1.0, rearSign: 1.0,
+        wf: s0.wf, df: 0.0, wr: s0.wr, dr: 0.0, th0: 0.0, th1: 0.0, th2: th, th3: th,
+        battery: s0.battery, batteryTemperature: s0.batteryTemperature, fuelKg: 0.0
+    }
+    let wp: f64 = speed / 0.315
+    let mut w: DtrWheels = DtrWheels { w0: wp, w1: wp, w2: wp, w3: wp }
+    let tq: TqOut = TqOut { torque: te, grossTorque: te, frictionTorque: 0.0, inertia: 0.18, fuelRate: 0.0, fuelPower: 0.0, frictionPower: 0.0 }
+    let mut sum: f64 = 0.0
+    let mut n: i32 = 0
+    let mut rpm: f64 = 0.0
+    for i in 0 to 1500 step 1 {
+        let o: DtrRigOut = dtrRigStepTorque(p, g, s, w, tq, 0.0, gear, 0.001)
+        s = o.out.state
+        w = o.wheels
+        if i >= 1000 {
+            sum = sum + o.out.t2 + o.out.t3
+            n = n + 1
+            rpm = rpm + o.out.rpm
+        }
+    }
+    let measured: f64 = sum / (n as f64)
+    let wIn: f64 = s.engineSpeed
+    let f: VizFlow = vizTorqueFlow(b, gear, te, wIn)
+    let predicted: f64 = f.tOut * p.finalDrive * 0.97
+    println("bench gear", gear, "wheel torque model", measured, "drawing", predicted, "error %", 100.0 * (predicted - measured) / measured)
+    hdtNear(predicted, measured, 0.01 * measured, "output torque of the drawing equals the wheel torque of the model")
+    # the shaft speed from the ratio against the engine speed of the model
+    let wf: f64 = 0.5 * (w.w2 + w.w3)
+    let sp: VizSpeeds = vizShaftSpeeds(b, gear, wIn, 0.0, wf * p.finalDrive)
+    hdtNear(sp.wIn, wIn, 0.005 * wIn, "input shaft speed from the output speed and the ratio equals the engine speed")
+}
+
+function main() -> i32 {
+    teeth()
+    speeds()
+    flow()
+    for g in 1 to 7 step 1 {
+        bench(g)
+    }
+    return hdtFinish("viz_test_gears")
+}

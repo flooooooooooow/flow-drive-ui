@@ -1,0 +1,166 @@
+# @module hud.backdrop
+# A simple road scene for the demonstrations: sky, hills, grass and the track seen from the car, drawn
+# in device pixels from the pose of the car and the centre line of a path. It stands in for the world
+# renderer so a HUD recording needs nothing else. Names carry a hud prefix.
+
+import hud.draw { HudDisplay, hdColor, hdCircle, hdGradient, hdRect, hdPoly, hdLine, hdLayoutScale, hdOrigin, hdClipReset, hdMaxF, hdMinF, hdClampF, HD_CAP_BUTT }
+import vehicle.driver { Path }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+let mut hb_buf: ptr<f64> = null
+
+# Project a quad given as four world (x, z) corners on the ground, clipped to the plane 1.5 m in front
+# of the camera, and fill it. quad is a scratch buffer of 24 doubles.
+function hbProject(d: ptr<HudDisplay>, cs: array<f64, 8>, x: f64, z: f64, fx: f64, fz: f64, rx: f64, rz: f64, hor: f64, camH: f64, foc: f64, near: f64, quad: ptr<f64>) -> void {
+    let w: f64 = d.w as f64
+    let mut n: i32 = 0
+    for q in 0 to 4 step 1 {
+        let q2: i32 = (q + 1) % 4
+        let ax: f64 = cs[2 * q] - x
+        let az: f64 = cs[2 * q + 1] - z
+        let bx: f64 = cs[2 * q2] - x
+        let bz: f64 = cs[2 * q2 + 1] - z
+        let da: f64 = ax * fx + az * fz
+        let db: f64 = bx * fx + bz * fz
+        if da >= near {
+            quad[2 * n] = w * 0.5 + (ax * rx + az * rz) / da * foc
+            quad[2 * n + 1] = hor + camH / da * foc
+            n = n + 1
+        }
+        if (da >= near) != (db >= near) {
+            let u: f64 = (near - da) / (db - da)
+            let ix: f64 = ax + (bx - ax) * u
+            let iz: f64 = az + (bz - az) * u
+            quad[2 * n] = w * 0.5 + (ix * rx + iz * rz) / near * foc
+            quad[2 * n + 1] = hor + camH / near * foc
+            n = n + 1
+        }
+    }
+    if n >= 3 {
+        hdPoly(d, quad, n)
+    }
+}
+
+# Draw the scene for a car at (x, z) with heading yaw (radians, left positive), on a track of the given
+# half width. time is only used to scroll the sky.
+export function hudBackdrop(d: ptr<HudDisplay>, path: Path, x: f64, z: f64, yaw: f64, halfWidth: f64, time: f64) -> void {
+    hdClipReset(d)
+    hdOrigin(d, 0.0, 0.0)
+    hdLayoutScale(d, 1.0 / d.scale)
+    let w: f64 = d.w as f64
+    let h: f64 = d.h as f64
+    let hor: f64 = h * 0.40
+    let foc: f64 = w * 0.62
+    # sky and a low sun
+    hdGradient(d, 0.0, 0.0, 0.0, hor, 0x20365E, 1.0, 0xD9A67A, 1.0)
+    hdRect(d, 0.0, 0.0, w, hor + 1.0)
+    hdColor(d, 0xFFE2B0, 0.22)
+    hdCircle(d, w * (0.5 - yaw * 0.9 + 0.2), hor * 0.78, h * 0.05)
+    # hills
+    hdColor(d, 0x2A3A4A, 1.0)
+    if hb_buf == null {
+        hb_buf = calloc(512, 8) as ptr<f64>
+    }
+    let hx: ptr<f64> = hb_buf
+    let nh: i32 = 33
+    for i in 0 to nh step 1 {
+        let u: f64 = (i as f64) / ((nh - 1) as f64)
+        let ang: f64 = yaw * 1.6 + u * 3.0
+        hx[2 * i] = u * w
+        hx[2 * i + 1] = hor - h * (0.035 + 0.03 * sin(ang * 2.0) + 0.02 * sin(ang * 5.0 + 1.0))
+    }
+    hx[2 * nh] = w
+    hx[2 * nh + 1] = hor + 2.0
+    hx[2 * nh + 2] = 0.0
+    hx[2 * nh + 3] = hor + 2.0
+    hdPoly(d, hx, nh + 2)
+    # grass
+    hdGradient(d, 0.0, hor, 0.0, h, 0x3E6B3A, 1.0, 0x1F4423, 1.0)
+    hdRect(d, 0.0, hor, w, h - hor)
+    let fx: f64 = cos(yaw)
+    let fz: f64 = -sin(yaw)
+    let rx: f64 = -fz
+    let rz: f64 = fx
+    let camH: f64 = 1.25
+    # find the nearest centre line point
+    let n: i32 = path.count
+    let mut near: i32 = 0
+    let mut best: f64 = 1.0e30
+    for i in 0 to n step 1 {
+        let dx: f64 = path.x[i] - x
+        let dz: f64 = path.z[i] - z
+        let dd: f64 = dx * dx + dz * dz
+        if dd < best {
+            best = dd
+            near = i
+        }
+    }
+    # segments from far to near, along the direction of travel (the path runs the way the car goes)
+    let ahead: i32 = 70
+    let behind: i32 = 6
+    let quad: ptr<f64> = &hb_buf[200]
+    for k in 0 to ahead + behind step 1 {
+        let idx: i32 = near + ahead - k
+        let i0: i32 = ((idx % n) + n) % n
+        let i1: i32 = (((idx + 1) % n) + n) % n
+        # edges of the segment
+        let c0x: f64 = path.x[i0]
+        let c0z: f64 = path.z[i0]
+        let c1x: f64 = path.x[i1]
+        let c1z: f64 = path.z[i1]
+        let tx: f64 = c1x - c0x
+        let tz: f64 = c1z - c0z
+        let tl: f64 = sqrt(tx * tx + tz * tz) + 1.0e-9
+        # right of the path direction
+        let nx: f64 = -tz / tl
+        let nz: f64 = tx / tl
+        let d0: f64 = (c0x - x) * fx + (c0z - z) * fz
+        let d1: f64 = (c1x - x) * fx + (c1z - z) * fz
+        if d0 < 1.0 or d1 < 1.0 {
+            continue
+        }
+        let stripe: i32 = idx % 2
+        # road, then kerbs, then the centre dashes
+        for layer in 0 to 3 step 1 {
+            let mut inner: f64 = halfWidth
+            let mut outer: f64 = halfWidth
+            if layer == 0 {
+                inner = -halfWidth
+                outer = halfWidth
+                if stripe == 0 {
+                    hdColor(d, 0x4A4D52, 1.0)
+                } else {
+                    hdColor(d, 0x45484D, 1.0)
+                }
+            } elif layer == 1 {
+                inner = halfWidth
+                outer = halfWidth + 1.3
+                if stripe == 0 {
+                    hdColor(d, 0xD8D8D8, 1.0)
+                } else {
+                    hdColor(d, 0xC8242A, 1.0)
+                }
+            } else {
+                inner = -halfWidth - 1.3
+                outer = -halfWidth
+                if stripe == 0 {
+                    hdColor(d, 0xD8D8D8, 1.0)
+                } else {
+                    hdColor(d, 0xC8242A, 1.0)
+                }
+            }
+            # corners: (c0 + inner n), (c0 + outer n), (c1 + outer n), (c1 + inner n)
+            let cs: array<f64, 8> = [c0x + inner * nx, c0z + inner * nz, c0x + outer * nx, c0z + outer * nz, c1x + outer * nx, c1z + outer * nz, c1x + inner * nx, c1z + inner * nz]
+            hbProject(d, cs, x, z, fx, fz, rx, rz, hor, camH, foc, 1.5, quad)
+        }
+        if stripe == 0 {
+            hdColor(d, 0xE8E8E8, 0.9)
+            let cs2: array<f64, 8> = [c0x - 0.12 * nx, c0z - 0.12 * nz, c0x + 0.12 * nx, c0z + 0.12 * nz, c1x + 0.12 * nx, c1z + 0.12 * nz, c1x - 0.12 * nx, c1z - 0.12 * nz]
+            hbProject(d, cs2, x, z, fx, fz, rx, rz, hor, camH, foc, 7.0, quad)
+        }
+    }
+    hdOrigin(d, 0.0, 0.0)
+}

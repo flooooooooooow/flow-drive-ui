@@ -1,0 +1,76 @@
+# The adapter from the research-grade vehicle: every field it fills equals the column of the
+# telemetry recorder (vehicle.metrics.telemetry) for the same step, so the HUD shows exactly what
+# docs/vehicle-metrics.md defines.
+#   flow run tests/hud/hud_test_adapt_hifi.flow
+
+import vehicle.metrics.telemetry { TelRec, telOpen, telStep, telClose }
+import vehicle.metrics.laptimer { LapTimer, ltNew, ltUpdate }
+import vehicle.metrics.rig { rgInput }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.hifipreset { hpSaloon, hpAtSpeed }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import hud.telemetry { HudTelemetry, hudTelemetryNew, hudHave, hudWheel, HUD_WHEEL_FZ, HUD_WHEEL_SURFACE, HUD_WHEEL_CARCASS, HUD_WHEEL_PRESSURE, HUD_WHEEL_BRAKE, HUD_WHEEL_UTIL, HUD_WHEEL_WEAR }
+import hud.adapt_hifi { hud_fill_from_hifi }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish }
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, 20.0, 3, 20.0)
+    let mut u: HvInput = rgInput()
+    u.throttle = 0.6
+    let mut rec: TelRec = telOpen("/tmp/hud_adapt_hifi.csv", 500.0)
+    let mut lt: LapTimer = ltNew(500.0, 3)
+    let t: ptr<HudTelemetry> = hudTelemetryNew()
+    let dt: f64 = 0.002
+    let mut worst: f64 = 0.0
+    for i in 0 to 1500 step 1 {
+        if i == 600 {
+            u.steerWheel = 0.8
+        }
+        if i == 1100 {
+            u.throttle = 0.0
+            u.brake = 0.7
+        }
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        lt = ltUpdate(lt, s.time, s.position.x)
+        let fuelBefore: f64 = rec.fuel
+        telStep(&rec, s, r.diag, u, p, road, lt, dt)
+        if i % 100 == 99 {
+            hud_fill_from_hifi(t, s, r.diag, u, p, fuelBefore)
+            let w: ptr<f64> = rec.row
+            hdtNear(t.time_s, w[0], 1.0e-9, "time_s")
+            hdtNear(t.speed_ms, w[4], 1.0e-9, "speed_ms")
+            hdtNear(t.accel_long_ms2, w[5], 1.0e-9, "ax_ms2")
+            hdtNear(t.accel_lat_ms2, w[6], 1.0e-9, "ay_ms2")
+            hdtNear(t.yaw_rate_rads, w[11], 1.0e-9, "yaw_rate_rads")
+            hdtNear(t.steer_wheel_rad, w[14], 1.0e-9, "steer_wheel_rad")
+            hdtNear(t.sideslip_rad, w[16], 1.0e-9, "sideslip_rad")
+            hdtNear(hudWheel(t, HUD_WHEEL_FZ, 0), w[20], 1.0e-9, "fz_fl_n")
+            hdtNear(hudWheel(t, HUD_WHEEL_UTIL, 0), w[23], 1.0e-9, "util_fl")
+            hdtNear(hudWheel(t, HUD_WHEEL_SURFACE, 0), w[27], 1.0e-9, "tire_surface_fl_c")
+            hdtNear(hudWheel(t, HUD_WHEEL_CARCASS, 1), w[17 + 15 + 11], 1.0e-9, "tire_carcass_fr_c")
+            hdtNear(hudWheel(t, HUD_WHEEL_PRESSURE, 2), w[17 + 30 + 12], 1.0e-9, "tire_pressure_rl_pa")
+            hdtNear(hudWheel(t, HUD_WHEEL_BRAKE, 3), w[17 + 45 + 13], 1.0e-9, "brake_temp_rr_c")
+            hdtNear(t.rpm, w[77], 1.0e-9, "engine_rpm")
+            hdtNear(t.engine_torque_nm, w[78], 1.0e-9, "engine_torque_nm")
+            hdtNear(t.engine_power_w, w[79], 1.0e-9, "engine_power_w")
+            hdtNear(t.gear, w[80], 1.0e-9, "gear")
+            hdtNear(t.clutch_slip_rads, w[81], 1.0e-9, "clutch_slip_rads")
+            hdtNear(t.throttle, w[82], 1.0e-9, "throttle")
+            hdtNear(t.brake, w[83], 1.0e-9, "brake_pedal")
+            hdtNear(t.fuel_rate_kgs, w[87], 1.0e-9, "fuel_flow_kgs")
+            hdtNear(t.fuel_used_kg, w[88], 1.0e-9, "fuel_used_kg")
+        }
+        s = r.state
+    }
+    telClose(&rec)
+    hdtCheck(t.speed_ms > 5.0, "the model moved")
+    hdtCheck(hudHave(t.rpm_redline) and t.rpm_redline > 4000.0, "redline from the parameters")
+    hdtCheck(not hudHave(hudWheel(t, HUD_WHEEL_WEAR, 0)), "tire wear is not available")
+    hdtCheck(not hudHave(t.coolant_c), "coolant temperature is not part of the vehicle state")
+    hdtCheck(t.is_electric == 0.0, "combustion car")
+    hdtCheck(hudWheel(t, HUD_WHEEL_SURFACE, 0) > 20.0, "tire surface temperature from the thermal model")
+    return hdtFinish("hud_test_adapt_hifi")
+}

@@ -1,0 +1,239 @@
+# @module carvis.cv_shadow
+# The shadow of the car on the road, drawn through the shade soups of the world renderer (render.raster,
+# soup mode 1, which darkens what lies below).
+#
+# Method: a planar projected shadow. The low detail body vertices are carried along the sun direction onto
+# the ground plane under the car (the plane through the four tyre contact points), and the 2D convex hull of
+# the projected points is the shadow outline. Seven nested copies of the hull, each a little larger and
+# lighter than the one inside, give a soft edge, because overlapping shade triangles multiply. A second
+# set of darker patches directly under the body and under each tyre is the contact shadow. Convex hulls
+# are a fair outline for a car seen from above. The shadow does not follow terrain that bends under the
+# car, because it lies on one plane.
+
+import vehicle.vmath { Vec3d, Mat3d, vec, vadd, mvec, mfromq }
+import vehicle.hifi { HvState, HvCorner }
+import carvis.cv_util { cvAllocF, cvAllocF32, cvAllocI }
+import carvis.cv_mesh { CvMesh }
+import carvis.cv_model { CvModel }
+import render.raster { rr_add_soup }
+
+const SH_NV: i32 = 1400
+const SH_NT: i32 = 2000
+
+let mut sh_pos: ptr<f32> = null
+let mut sh_col: ptr<u32> = null
+let mut sh_idx: ptr<i32> = null
+let mut sh_nv: i32 = 0
+let mut sh_nt: i32 = 0
+let mut sh_pts: ptr<f64> = null
+let mut sh_hull: ptr<f64> = null
+let mut sh_foot: ptr<f64> = null
+
+function shAdd(x: f64, y: f64, z: f64, camx: f64, camz: f64, k: i32) -> i32 {
+    let i: i32 = sh_nv
+    sh_pos[i * 3] = (x - camx) as f32
+    sh_pos[i * 3 + 1] = y as f32
+    sh_pos[i * 3 + 2] = (z - camz) as f32
+    sh_col[i] = (k as u32) + 4278190080
+    sh_nv = i + 1
+    return i
+}
+
+# Fan of a convex polygon (pts are x, z pairs, n points) scaled about (cx, cz) by sc, on the plane
+# y = y0 + gx (x - px) + gz (z - pz). k is the darkening, 255 for none.
+function shFan(pts: ptr<f64>, n: i32, cx: f64, cz: f64, sc: f64, y0: f64, gx: f64, gz: f64, px: f64, pz: f64, camx: f64, camz: f64, k: i32) -> void {
+    if sh_nv + n + 2 >= SH_NV or sh_nt + n >= SH_NT {
+        return
+    }
+    let yc: f64 = y0 + gx * (cx - px) + gz * (cz - pz)
+    let c: i32 = shAdd(cx, yc + 0.04, cz, camx, camz, k)
+    let first: i32 = sh_nv
+    for i in 0 to n {
+        let x: f64 = cx + (pts[i * 2] - cx) * sc
+        let z: f64 = cz + (pts[i * 2 + 1] - cz) * sc
+        shAdd(x, y0 + gx * (x - px) + gz * (z - pz) + 0.04, z, camx, camz, k)
+    }
+    for i in 0 to n {
+        let a: i32 = first + i
+        let b: i32 = first + (i + 1) % n
+        sh_idx[sh_nt * 3] = c
+        sh_idx[sh_nt * 3 + 1] = a
+        sh_idx[sh_nt * 3 + 2] = b
+        sh_nt = sh_nt + 1
+    }
+}
+
+# Convex hull (Andrew monotone chain) of m points (x, z pairs, sorted in place by x). Returns the hull
+# size and writes the hull to out.
+function shHull(p: ptr<f64>, m: i32, out: ptr<f64>) -> i32 {
+    # insertion sort by x then z (m is a few hundred)
+    for i in 1 to m {
+        let x: f64 = p[i * 2]
+        let z: f64 = p[i * 2 + 1]
+        let mut j: i32 = i - 1
+        while j >= 0 and (p[j * 2] > x or (p[j * 2] == x and p[j * 2 + 1] > z)) {
+            p[(j + 1) * 2] = p[j * 2]
+            p[(j + 1) * 2 + 1] = p[j * 2 + 1]
+            j = j - 1
+        }
+        p[(j + 1) * 2] = x
+        p[(j + 1) * 2 + 1] = z
+    }
+    let mut k: i32 = 0
+    for i in 0 to m {
+        while k >= 2 and shCross(out, k, p[i * 2], p[i * 2 + 1]) <= 0.0 {
+            k = k - 1
+        }
+        out[k * 2] = p[i * 2]
+        out[k * 2 + 1] = p[i * 2 + 1]
+        k = k + 1
+    }
+    let t: i32 = k + 1
+    let mut i: i32 = m - 2
+    while i >= 0 {
+        while k >= t and shCross(out, k, p[i * 2], p[i * 2 + 1]) <= 0.0 {
+            k = k - 1
+        }
+        out[k * 2] = p[i * 2]
+        out[k * 2 + 1] = p[i * 2 + 1]
+        k = k + 1
+        i = i - 1
+    }
+    return k - 1
+}
+
+function shCross(h: ptr<f64>, k: i32, x: f64, z: f64) -> f64 {
+    let ax: f64 = h[(k - 2) * 2]
+    let az: f64 = h[(k - 2) * 2 + 1]
+    let bx: f64 = h[(k - 1) * 2]
+    let bz: f64 = h[(k - 1) * 2 + 1]
+    return (bx - ax) * (z - az) - (bz - az) * (x - ax)
+}
+
+# Queues the shadow of the car. sun is the unit vector to the sun in the world, strength scales the darkness
+# (0 at night, 1 in full sun).
+export function cvShadowQueue(m: ptr<CvModel>, s: HvState, camx: f64, camz: f64, sx: f64, sy: f64, sz: f64, strength: f64) -> void {
+    if sh_pos == null {
+        sh_pos = cvAllocF32(SH_NV * 3)
+        sh_col = cvAllocI(SH_NV) as ptr<u32>
+        sh_idx = cvAllocI(SH_NT * 3)
+        sh_pts = cvAllocF(2400)
+        sh_hull = cvAllocF(4800)
+        sh_foot = cvAllocF(64)
+    }
+    sh_nv = 0
+    sh_nt = 0
+    let rb: Mat3d = mfromq(s.orientation)
+    # ground plane through the four tyre bottoms
+    let r: f64 = m.spec.tyreR
+    let w0: Vec3d = vadd(s.position, mvec(rb, s.c0.pose.wc))
+    let w1: Vec3d = vadd(s.position, mvec(rb, s.c1.pose.wc))
+    let w2: Vec3d = vadd(s.position, mvec(rb, s.c2.pose.wc))
+    let w3: Vec3d = vadd(s.position, mvec(rb, s.c3.pose.wc))
+    let gyf: f64 = 0.5 * (w0.y + w1.y) - r
+    let gyr: f64 = 0.5 * (w2.y + w3.y) - r
+    let gyl: f64 = 0.5 * (w0.y + w2.y) - r
+    let gyrt: f64 = 0.5 * (w1.y + w3.y) - r
+    let cx: f64 = 0.25 * (w0.x + w1.x + w2.x + w3.x)
+    let cz: f64 = 0.25 * (w0.z + w1.z + w2.z + w3.z)
+    let y0: f64 = 0.25 * (gyf + gyr + gyl + gyrt)
+    let fx: f64 = 0.5 * (w0.x + w1.x) - 0.5 * (w2.x + w3.x)
+    let fz: f64 = 0.5 * (w0.z + w1.z) - 0.5 * (w2.z + w3.z)
+    let fl: f64 = sqrt(fx * fx + fz * fz) + 1.0e-9
+    let slopeLong: f64 = (gyf - gyr) / fl
+    let rx: f64 = 0.5 * (w1.x + w3.x) - 0.5 * (w0.x + w2.x)
+    let rz: f64 = 0.5 * (w1.z + w3.z) - 0.5 * (w0.z + w2.z)
+    let rl: f64 = sqrt(rx * rx + rz * rz) + 1.0e-9
+    let slopeLat: f64 = (gyrt - gyl) / rl
+    # plane gradients in world x and z from the two directional slopes
+    let ux: f64 = fx / fl
+    let uz: f64 = fz / fl
+    let vx: f64 = rx / rl
+    let vz: f64 = rz / rl
+    let det: f64 = ux * vz - uz * vx
+    let mut gx: f64 = 0.0
+    let mut gz: f64 = 0.0
+    if det > 1.0e-6 or det < -1.0e-6 {
+        gx = (slopeLong * vz - slopeLat * uz) / det
+        gz = (ux * slopeLat - vx * slopeLong) / det
+    }
+    # project the low detail body vertices along the sun onto the plane
+    let me: ptr<CvMesh> = m.body2
+    let step: i32 = me.nv / 400 + 1
+    let pts: ptr<f64> = sh_pts
+    let mut n: i32 = 0
+    for i in 0 to me.nv {
+        if i % step != 0 {
+            continue
+        }
+        let v: Vec3d = vadd(s.position, mvec(rb, vec(me.pos[i * 3] as f64, me.pos[i * 3 + 1] as f64, me.pos[i * 3 + 2] as f64)))
+        let gy: f64 = y0 + gx * (v.x - cx) + gz * (v.z - cz)
+        let h: f64 = v.y - gy
+        if h < 0.0 {
+            pts[n * 2] = v.x
+            pts[n * 2 + 1] = v.z
+        } else {
+            let t: f64 = h / (sy + 0.05)
+            pts[n * 2] = v.x - sx * t
+            pts[n * 2 + 1] = v.z - sz * t
+        }
+        n = n + 1
+    }
+    let hull: ptr<f64> = sh_hull
+    let hn: i32 = shHull(pts, n, hull)
+    if hn >= 3 {
+        let mut hx: f64 = 0.0
+        let mut hz: f64 = 0.0
+        for i in 0 to hn {
+            hx = hx + hull[i * 2]
+            hz = hz + hull[i * 2 + 1]
+        }
+        hx = hx / (hn as f64)
+        hz = hz / (hn as f64)
+        let mut dark: f64 = 255.0 - 96.0 * strength
+        for q in 0 to 7 {
+            let sc: f64 = 1.12 - 0.03 * (q as f64)
+            let k: f64 = 255.0 - (255.0 - dark) * 0.27
+            shFan(hull, hn, hx, hz, sc, y0, gx, gz, cx, cz, camx, camz, k as i32)
+        }
+    }
+    # contact shadow: a footprint of the body under the car and a patch under each tyre
+    let foot: ptr<f64> = sh_foot
+    let hw: f64 = 0.5 * m.spec.track
+    let xf: f64 = m.spec.xFront + 0.25
+    let xr: f64 = m.spec.xRear - 0.25
+    let fw: f64 = hw + 0.05
+    for i in 0 to 6 {
+        let a: f64 = 6.283185307179586 * (i as f64) / 6.0
+        let lx: f64 = 0.5 * (xf + xr) + 0.5 * (xf - xr) * cos(a) * 1.15
+        let lz: f64 = fw * sin(a) * 1.1
+        let wv: Vec3d = vadd(s.position, mvec(rb, vec(lx, 0.0, lz)))
+        foot[i * 2] = wv.x
+        foot[i * 2 + 1] = wv.z
+    }
+    let c0: Vec3d = vadd(s.position, mvec(rb, vec(0.5 * (xf + xr), 0.0, 0.0)))
+    for q in 0 to 2 {
+        shFan(foot, 6, c0.x, c0.z, 1.0 - 0.15 * (q as f64), y0, gx, gz, cx, cz, camx, camz, 228 - 22 * q)
+    }
+    for w in 0 to 4 {
+        let mut wv: Vec3d = w0
+        if w == 1 {
+            wv = w1
+        }
+        if w == 2 {
+            wv = w2
+        }
+        if w == 3 {
+            wv = w3
+        }
+        let tp: ptr<f64> = &sh_foot[16]
+        for i in 0 to 6 {
+            let a: f64 = 6.283185307179586 * (i as f64) / 6.0
+            let q: Vec3d = mvec(rb, vec(0.17 * cos(a), 0.0, m.spec.tyreW * 0.65 * sin(a)))
+            tp[i * 2] = wv.x + q.x
+            tp[i * 2 + 1] = wv.z + q.z
+        }
+        shFan(tp, 6, wv.x, wv.z, 1.0, y0, gx, gz, cx, cz, camx, camz, 165)
+    }
+    rr_add_soup(sh_pos, sh_col, sh_idx, sh_nv, sh_nt, true, 1)
+}

@@ -1,0 +1,259 @@
+# @module hud.layouts
+# The five layouts. A layout places widgets in a 1440 x 900 design space, anchored to the left,
+# centre or right edge and to the top or bottom of the display, and asks each widget through its fade
+# state whether to draw. A widget draws when the layout has it and its bit is set in the config.
+# Names carry a hud prefix.
+
+import hud.draw { HudDisplay, hdColor, hdGradient, hdRRect, hdRect, hdLine, hdArc, hdCircle, hdOrigin, hdClip, hdClipReset, hdMinF, hdMaxF, hdClampF, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdText, hdNum, hdJoin, HD_FACE_REGULAR, HD_FACE_BOLD, HD_LEFT, HD_CENTER, HD_RIGHT, HD_BASE, HD_MID }
+import hud.state { HudState }
+import hud.config { HudConfig, HUD_W_TACH, HUD_W_SPEED, HUD_W_GEAR, HUD_W_SHIFT, HUD_W_PEDALS, HUD_W_ASSIST, HUD_W_STEER, HUD_W_GMETER, HUD_W_ENGINE, HUD_W_TIRES, HUD_W_WARN, HUD_W_SIGNALS, HUD_W_ODO, HUD_W_MINIMAP, HUD_W_LAP, HUD_W_GRAPHS, HUD_W_DEBUG, HUD_W_MFD, HUD_MFD_PAGES, hudWidgetOn }
+import hud.telemetry { HudTelemetry, hudHave }
+import hud.theme { hudLabel, HL_TRIP_PAGE, HL_TIRE_PAGE, HL_DRIVE_PAGE, HL_POWER_PAGE, HC_TEXT, HC_DIM, HC_FAINT, HC_ACCENT, HC_EDGE, HC_PANEL }
+import hud.ui { hudCol, hudRole, hudLerpRgb, hudBegin, hudEnd, hudPanel, hudCaption, hudDash }
+import hud.dials { hudTach, hudSpeed, hudGear, hudShiftLights, hudCompact }
+import hud.meters { hudPedals, hudAssists, hudSteering, hudGMeter, hudEngine, hudConsumption, hudTires, hudTiresRow, hudIsElectric }
+import hud.status { hudWarnings, hudSignals, hudAnyWarning, hudOdo, hudClockTemp, hudLapPanel, hudPosition, hudMinimap, hudGraphs, hudDebug }
+
+# Set the origin for a group of widgets. ax: 0 left, 1 centre, 2 right. ay: 0 top, 1 bottom.
+function hudAnchor(d: ptr<HudDisplay>, ax: i32, ay: i32) -> void {
+    let w: f64 = (d.w as f64) / d.s
+    let h: f64 = (d.h as f64) / d.s
+    hdOrigin(d, (ax as f64) * 0.5 * (w - 1440.0), (ay as f64) * (h - 900.0))
+}
+
+function hudWant(c: ptr<HudConfig>, bit: i32) -> bool {
+    return hudWidgetOn(c, bit)
+}
+
+# ---- cockpit -------------------------------------------------------------------------------------
+
+# The steering wheel rim across the bottom of the display, turned by the steering angle.
+function hudCockpitWheel(d: ptr<HudDisplay>, s: ptr<HudState>, t: ptr<HudTelemetry>) -> void {
+    let cx: f64 = 720.0
+    let cy: f64 = 1470.0
+    let r: f64 = 640.0
+    hdColor(d, 0x1B1F26, 1.0)
+    hdArc(d, cx, cy, r, 0.0, 6.283185307179586, 50.0, HD_CAP_BUTT)
+    hdColor(d, 0x39404A, 1.0)
+    hdArc(d, cx, cy, r + 24.0, 0.0, 6.283185307179586, 2.0, HD_CAP_BUTT)
+    hdColor(d, 0x0A0C0F, 1.0)
+    hdArc(d, cx, cy, r - 24.0, 0.0, 6.283185307179586, 2.0, HD_CAP_BUTT)
+    let mut a: f64 = -1.5707963267948966
+    if hudHave(t.steer_wheel_rad) {
+        a = a - s.steerV
+    }
+    # the straight ahead mark, a bright band on the rim
+    hdColor(d, hudRole(s, HC_ACCENT), 1.0)
+    hdArc(d, cx, cy, r, a - 0.012, a + 0.012, 50.0, HD_CAP_BUTT)
+}
+
+function hudMfdPage(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hudPanel(d, s, c, x, y, w, h, 12.0)
+    let page: i32 = c.mfd_page % HUD_MFD_PAGES
+    let mut title: string = hudLabel(s, HL_TRIP_PAGE)
+    if page == 1 {
+        title = hudLabel(s, HL_TIRE_PAGE)
+    } elif page == 2 {
+        title = hudLabel(s, HL_DRIVE_PAGE)
+    } elif page == 3 {
+        title = hudLabel(s, HL_POWER_PAGE)
+    }
+    hudCaption(d, s, x + 14.0, y + 20.0, title, 10.5, HD_LEFT | HD_BASE)
+    hudClockTemp(d, s, c, t, x + w - 68.0, y + 20.0)
+    # page dots
+    for i in 0 to HUD_MFD_PAGES step 1 {
+        if i == page {
+            hudCol(d, s, HC_ACCENT, 1.0)
+        } else {
+            hudCol(d, s, HC_FAINT, 1.0)
+        }
+        hdCircle(d, x + w - 16.0 - ((HUD_MFD_PAGES - 1 - i) as f64) * 12.0, y + 16.0, 3.0)
+    }
+    let cy: f64 = y + 28.0
+    if page == 0 {
+        hudOdo(d, s, c, t, x + 14.0, cy + 8.0, 150.0)
+        hudConsumption(d, s, c, t, x + 192.0, cy + 4.0, w - 202.0)
+        if hudIsElectric(t) {
+            hudEngine(d, s, c, t, x + 190.0, cy + 54.0, w - 200.0, 20.0)
+        }
+    } elif page == 1 {
+        hudTiresRow(d, s, c, t, x + 8.0, cy, w - 16.0, h - 30.0)
+    } elif page == 2 {
+        hudPedals(d, s, c, t, x + 22.0, cy + 2.0, 52.0)
+        hudGMeter(d, s, c, t, x + 150.0, cy + 38.0, 34.0, 2)
+        hudSteering(d, s, c, t, x + 244.0, cy + 36.0, 28.0)
+    } else {
+        hudEngine(d, s, c, t, x + 14.0, cy, w - 28.0, 19.5)
+    }
+}
+
+export function hudLayoutCockpit(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    hudAnchor(d, 1, 1)
+    # the cluster glass
+    hdGradient(d, 0.0, 520.0, 0.0, 900.0, 0x0C0F13, 0.78 * c.panel_alpha + 0.2, 0x050608, 0.9)
+    hdRRect(d, 230.0, 520.0, 980.0, 420.0, 60.0, 0.0)
+    hudCol(d, s, HC_EDGE, 0.9)
+    hdRRect(d, 230.5, 520.5, 979.0, 419.0, 60.0, 1.0)
+    if hudBegin(d, s, c, HUD_W_TACH, hudWant(c, HUD_W_TACH)) {
+        hudTach(d, s, c, t, 410.0, 690.0, 150.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_SPEED, hudWant(c, HUD_W_SPEED)) {
+        hudSpeed(d, s, c, t, 1030.0, 690.0, 150.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_SHIFT, hudWant(c, HUD_W_SHIFT)) {
+        hudShiftLights(d, s, c, t, 720.0, 550.0, 250.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_GEAR, hudWant(c, HUD_W_GEAR)) {
+        hudGear(d, s, c, t, 720.0, 598.0, 56.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_SIGNALS, hudWant(c, HUD_W_SIGNALS)) {
+        hudSignals(d, s, c, t, 720.0, 598.0, 26.0, 90.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_WARN, hudWant(c, HUD_W_WARN)) {
+        hudWarnings(d, s, c, t, 720.0, 656.0, 18.0, 12)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_MFD, hudWant(c, HUD_W_MFD)) {
+        hudMfdPage(d, s, c, t, 570.0, 676.0, 300.0, 134.0)
+        hudEnd(d, s)
+    }
+    hudCockpitWheel(d, s, t)
+    hudDebugOverlay(d, s, c, t, 0, 0, 20.0, 20.0)
+}
+
+# ---- chase ---------------------------------------------------------------------------------------
+
+export function hudLayoutChase(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    hudAnchor(d, 0, 0)
+    if hudBegin(d, s, c, HUD_W_MINIMAP, hudWant(c, HUD_W_MINIMAP)) {
+        hudMinimap(d, s, c, t, 20.0, 600.0, 220.0, 190.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 1, 1)
+    if hudBegin(d, s, c, HUD_W_SHIFT, hudWant(c, HUD_W_SHIFT)) {
+        hudShiftLights(d, s, c, t, 720.0, 712.0, 190.0)
+        hudEnd(d, s)
+    }
+    let ring: bool = hudWant(c, HUD_W_TACH) or hudWant(c, HUD_W_SPEED) or hudWant(c, HUD_W_GEAR)
+    if hudBegin(d, s, c, HUD_W_SPEED, hudWant(c, HUD_W_SPEED) or hudWant(c, HUD_W_TACH)) {
+        hudCompact(d, s, c, t, 720.0, 810.0, 86.0, hudWant(c, HUD_W_TACH), hudWant(c, HUD_W_SPEED), hudWant(c, HUD_W_GEAR))
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_PEDALS, hudWant(c, HUD_W_PEDALS)) {
+        hudPedals(d, s, c, t, 520.0, 764.0, 72.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_SIGNALS, hudWant(c, HUD_W_SIGNALS)) {
+        hudSignals(d, s, c, t, 720.0, 684.0, 22.0, 120.0)
+        hudEnd(d, s)
+    }
+    # warning lights appear only while one is lit
+    if hudBegin(d, s, c, HUD_W_WARN, hudWant(c, HUD_W_WARN) and hudAnyWarning(t)) {
+        hudWarnings(d, s, c, t, 720.0, 655.0, 15.0, 12)
+        hudEnd(d, s)
+    }
+    hudDebugOverlay(d, s, c, t, 0, 0, 20.0, 20.0)
+}
+
+# ---- race ----------------------------------------------------------------------------------------
+
+export function hudLayoutRace(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    hudAnchor(d, 1, 0)
+    if hudBegin(d, s, c, HUD_W_LAP, hudWant(c, HUD_W_LAP)) {
+        hudLapPanel(d, s, c, t, 560.0, 20.0, 320.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 0, 0)
+    if hudBegin(d, s, c, HUD_W_LAP, hudWant(c, HUD_W_LAP)) {
+        hudPosition(d, s, c, t, 20.0, 20.0, 230.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 2, 0)
+    if hudBegin(d, s, c, HUD_W_MINIMAP, hudWant(c, HUD_W_MINIMAP)) {
+        hudMinimap(d, s, c, t, 1190.0, 20.0, 230.0, 230.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 0, 1)
+    if hudBegin(d, s, c, HUD_W_TIRES, hudWant(c, HUD_W_TIRES)) {
+        hudTires(d, s, c, t, 20.0, 636.0, 250.0, 244.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 1, 1)
+    if hudBegin(d, s, c, HUD_W_SHIFT, hudWant(c, HUD_W_SHIFT)) {
+        hudShiftLights(d, s, c, t, 720.0, 712.0, 230.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_SPEED, hudWant(c, HUD_W_SPEED) or hudWant(c, HUD_W_TACH)) {
+        hudCompact(d, s, c, t, 720.0, 810.0, 86.0, hudWant(c, HUD_W_TACH), hudWant(c, HUD_W_SPEED), hudWant(c, HUD_W_GEAR))
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 2, 1)
+    if hudBegin(d, s, c, HUD_W_PEDALS, hudWant(c, HUD_W_PEDALS)) {
+        hudPedals(d, s, c, t, 1196.0, 744.0, 90.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_ASSIST, hudWant(c, HUD_W_ASSIST)) {
+        hudAssists(d, s, c, t, 1176.0, 640.0, 120.0)
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_GMETER, hudWant(c, HUD_W_GMETER)) {
+        hudGMeter(d, s, c, t, 1350.0, 770.0, 62.0, 1)
+        hudEnd(d, s)
+    }
+    hudDebugOverlay(d, s, c, t, 0, 0, 20.0, 160.0)
+}
+
+# ---- telemetry -----------------------------------------------------------------------------------
+
+export function hudLayoutTelemetry(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    hudAnchor(d, 0, 0)
+    if hudBegin(d, s, c, HUD_W_GRAPHS, hudWant(c, HUD_W_GRAPHS)) {
+        hudGraphs(d, s, c, t, 20.0, 20.0, 640.0, 560.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 1, 1)
+    if hudBegin(d, s, c, HUD_W_SPEED, hudWant(c, HUD_W_SPEED) or hudWant(c, HUD_W_TACH)) {
+        hudCompact(d, s, c, t, 720.0, 810.0, 86.0, hudWant(c, HUD_W_TACH), hudWant(c, HUD_W_SPEED), hudWant(c, HUD_W_GEAR))
+        hudEnd(d, s)
+    }
+    if hudBegin(d, s, c, HUD_W_SHIFT, hudWant(c, HUD_W_SHIFT)) {
+        hudShiftLights(d, s, c, t, 720.0, 712.0, 190.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 2, 1)
+    if hudBegin(d, s, c, HUD_W_GMETER, hudWant(c, HUD_W_GMETER)) {
+        hudGMeter(d, s, c, t, 1330.0, 770.0, 70.0, 1)
+        hudEnd(d, s)
+    }
+    hudDebugOverlay(d, s, c, t, 2, 0, 1090.0, 20.0)
+}
+
+# ---- debug ---------------------------------------------------------------------------------------
+
+export function hudLayoutDebug(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    hudAnchor(d, 0, 0)
+    if hudBegin(d, s, c, HUD_W_DEBUG, true) {
+        hudDebug(d, s, c, t, 20.0, 20.0, 360.0)
+        hudEnd(d, s)
+    }
+    hudAnchor(d, 1, 1)
+    if hudBegin(d, s, c, HUD_W_SPEED, hudWant(c, HUD_W_SPEED) or hudWant(c, HUD_W_TACH)) {
+        hudCompact(d, s, c, t, 720.0, 810.0, 86.0, hudWant(c, HUD_W_TACH), hudWant(c, HUD_W_SPEED), hudWant(c, HUD_W_GEAR))
+        hudEnd(d, s)
+    }
+}
+
+# The debug panel as an overlay in the other layouts, drawn when its bit is set.
+function hudDebugOverlay(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, ax: i32, ay: i32, x: f64, y: f64) -> void {
+    hudAnchor(d, ax, ay)
+    if hudBegin(d, s, c, HUD_W_DEBUG, hudWant(c, HUD_W_DEBUG)) {
+        hudDebug(d, s, c, t, x, y, 340.0)
+        hudEnd(d, s)
+    }
+}

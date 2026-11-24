@@ -1,0 +1,276 @@
+# @module carvis.cv_prim
+# Mesh primitives for the parts of the car that are not the lofted body: lathes (tyres, rims, hubs, discs),
+# boxes, tubes, ellipsoids and sectors. Each primitive appends vertices and triangles to a CvMesh and
+# orients its triangles outward, so every solid is closed and consistent.
+
+import carvis.cv_util { cvAllocF, cvAbs }
+import carvis.cv_mesh { CvMesh, cvMeshVert, cvMeshTri, cvMeshRangeFix }
+
+# Appends a triangle unless it has no area.
+export function cvPrimTri(m: ptr<CvMesh>, a: i32, b: i32, c: i32, mat: i32) -> void {
+    let e1x: f64 = (m.pos[b * 3] - m.pos[a * 3]) as f64
+    let e1y: f64 = (m.pos[b * 3 + 1] - m.pos[a * 3 + 1]) as f64
+    let e1z: f64 = (m.pos[b * 3 + 2] - m.pos[a * 3 + 2]) as f64
+    let e2x: f64 = (m.pos[c * 3] - m.pos[a * 3]) as f64
+    let e2y: f64 = (m.pos[c * 3 + 1] - m.pos[a * 3 + 1]) as f64
+    let e2z: f64 = (m.pos[c * 3 + 2] - m.pos[a * 3 + 2]) as f64
+    let nx: f64 = e1y * e2z - e1z * e2y
+    let ny: f64 = e1z * e2x - e1x * e2z
+    let nz: f64 = e1x * e2y - e1y * e2x
+    if nx * nx + ny * ny + nz * nz < 1.0e-18 {
+        return
+    }
+    cvMeshTri(m, a, b, c, mat)
+}
+
+# Revolves a closed profile of np (r, z) points about the z axis in segs steps. par0 and par1 are stored as
+# the two vertex parameters. The solid is oriented outward.
+export function cvPrimLathe(m: ptr<CvMesh>, prof: ptr<f64>, np: i32, segs: i32, mat: i32, par0: f64, par1: f64) -> void {
+    let v0: i32 = m.nv
+    let t0: i32 = m.nt
+    for i in 0 to np {
+        for k in 0 to segs {
+            let a: f64 = 6.283185307179586 * (k as f64) / (segs as f64)
+            cvMeshVert(m, prof[i * 2] * cos(a), prof[i * 2] * sin(a), prof[i * 2 + 1], par0, par1)
+        }
+    }
+    for i in 0 to np {
+        let i1: i32 = (i + 1) % np
+        for k in 0 to segs {
+            let k1: i32 = (k + 1) % segs
+            let a: i32 = v0 + i * segs + k
+            let b: i32 = v0 + i1 * segs + k
+            let c: i32 = v0 + i1 * segs + k1
+            let d: i32 = v0 + i * segs + k1
+            cvPrimTri(m, a, b, c, mat)
+            cvPrimTri(m, a, c, d, mat)
+        }
+    }
+    cvMeshRangeFix(m, t0, m.nt)
+}
+
+# A flat annulus facing +z at height z, between radii r0 and r1 (single sided).
+export function cvPrimDisc(m: ptr<CvMesh>, r0: f64, r1: f64, z: f64, segs: i32, mat: i32, par0: f64) -> void {
+    let v0: i32 = m.nv
+    for k in 0 to segs {
+        let a: f64 = 6.283185307179586 * (k as f64) / (segs as f64)
+        cvMeshVert(m, r0 * cos(a), r0 * sin(a), z, par0, 0.0)
+        cvMeshVert(m, r1 * cos(a), r1 * sin(a), z, par0, 1.0)
+    }
+    for k in 0 to segs {
+        let k1: i32 = (k + 1) % segs
+        let a: i32 = v0 + k * 2
+        let b: i32 = v0 + k * 2 + 1
+        let c: i32 = v0 + k1 * 2 + 1
+        let d: i32 = v0 + k1 * 2
+        cvPrimTri(m, a, b, c, mat)
+        cvPrimTri(m, a, c, d, mat)
+    }
+}
+
+# Adds a convex solid from 8 box-like corners ordered as a cube (bottom 0 to 3 round, top 4 to 7 above them).
+export function cvPrimHex(m: ptr<CvMesh>, c: ptr<f64>, mat: i32, par0: f64, par1: f64) -> void {
+    let v0: i32 = m.nv
+    let t0: i32 = m.nt
+    for i in 0 to 8 {
+        cvMeshVert(m, c[i * 3], c[i * 3 + 1], c[i * 3 + 2], par0, par1)
+    }
+    let q: array<i32, 24> = [0, 1, 2, 3, 4, 7, 6, 5, 0, 4, 5, 1, 1, 5, 6, 2, 2, 6, 7, 3, 3, 7, 4, 0]
+    for f in 0 to 6 {
+        let a: i32 = v0 + q[f * 4]
+        let b: i32 = v0 + q[f * 4 + 1]
+        let cc: i32 = v0 + q[f * 4 + 2]
+        let d: i32 = v0 + q[f * 4 + 3]
+        cvPrimTri(m, a, b, cc, mat)
+        cvPrimTri(m, a, cc, d, mat)
+    }
+    cvMeshRangeFix(m, t0, m.nt)
+}
+
+# An axis aligned box turned about z by pitch (radians), centre (cx, cy, cz), half sizes (hx, hy, hz).
+export function cvPrimBox(m: ptr<CvMesh>, cx: f64, cy: f64, cz: f64, hx: f64, hy: f64, hz: f64, pitch: f64, mat: i32, par0: f64, par1: f64) -> void {
+    let c: ptr<f64> = cvAllocF(24)
+    let cs: f64 = cos(pitch)
+    let sn: f64 = sin(pitch)
+    for i in 0 to 8 {
+        let mut sx: f64 = -1.0
+        let mut sy: f64 = -1.0
+        let mut sz: f64 = -1.0
+        let low: i32 = i % 4
+        if low == 1 or low == 2 {
+            sx = 1.0
+        }
+        if low == 2 or low == 3 {
+            sz = 1.0
+        }
+        if i >= 4 {
+            sy = 1.0
+        }
+        let lx: f64 = sx * hx
+        let ly: f64 = sy * hy
+        c[i * 3] = cx + cs * lx - sn * ly
+        c[i * 3 + 1] = cy + sn * lx + cs * ly
+        c[i * 3 + 2] = cz + sz * hz
+    }
+    cvPrimHex(m, c, mat, par0, par1)
+}
+
+# A round tube between two points with radius r and a flat end at each end.
+export function cvPrimTube(m: ptr<CvMesh>, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, r: f64, segs: i32, mat: i32) -> void {
+    let dx: f64 = bx - ax
+    let dy: f64 = by - ay
+    let dz: f64 = bz - az
+    let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+    if l < 1.0e-6 {
+        return
+    }
+    let tx: f64 = dx / l
+    let ty: f64 = dy / l
+    let tz: f64 = dz / l
+    # a perpendicular
+    let mut px: f64 = 0.0
+    let mut py: f64 = 1.0
+    let mut pz: f64 = 0.0
+    if cvAbs(ty) > 0.9 {
+        px = 1.0
+        py = 0.0
+    }
+    let mut ux: f64 = ty * pz - tz * py
+    let mut uy: f64 = tz * px - tx * pz
+    let mut uz: f64 = tx * py - ty * px
+    let ul: f64 = sqrt(ux * ux + uy * uy + uz * uz)
+    ux = ux / ul
+    uy = uy / ul
+    uz = uz / ul
+    let wx: f64 = ty * uz - tz * uy
+    let wy: f64 = tz * ux - tx * uz
+    let wz: f64 = tx * uy - ty * ux
+    let v0: i32 = m.nv
+    let t0: i32 = m.nt
+    for e in 0 to 2 {
+        let mut cx: f64 = ax
+        let mut cy: f64 = ay
+        let mut cz: f64 = az
+        if e == 1 {
+            cx = bx
+            cy = by
+            cz = bz
+        }
+        for k in 0 to segs {
+            let a: f64 = 6.283185307179586 * (k as f64) / (segs as f64)
+            let ca: f64 = r * cos(a)
+            let sa: f64 = r * sin(a)
+            cvMeshVert(m, cx + ux * ca + wx * sa, cy + uy * ca + wy * sa, cz + uz * ca + wz * sa, 0.0, 0.0)
+        }
+    }
+    let ca: i32 = cvMeshVert(m, ax, ay, az, 0.0, 0.0)
+    let cb: i32 = cvMeshVert(m, bx, by, bz, 0.0, 0.0)
+    for k in 0 to segs {
+        let k1: i32 = (k + 1) % segs
+        let a: i32 = v0 + k
+        let b: i32 = v0 + k1
+        let c: i32 = v0 + segs + k1
+        let d: i32 = v0 + segs + k
+        cvPrimTri(m, a, b, c, mat)
+        cvPrimTri(m, a, c, d, mat)
+        cvPrimTri(m, ca, b, a, mat)
+        cvPrimTri(m, cb, d, c, mat)
+    }
+    cvMeshRangeFix(m, t0, m.nt)
+}
+
+# An ellipsoid with radii (rx, ry, rz) about a centre, with the given number of segments and rings.
+export function cvPrimEllipsoid(m: ptr<CvMesh>, cx: f64, cy: f64, cz: f64, rx: f64, ry: f64, rz: f64, segs: i32, rings: i32, mat: i32, par0: f64, par1: f64) -> void {
+    let v0: i32 = m.nv
+    let t0: i32 = m.nt
+    for i in 0 to rings + 1 {
+        let ph: f64 = 3.141592653589793 * (i as f64) / (rings as f64)
+        for k in 0 to segs {
+            let a: f64 = 6.283185307179586 * (k as f64) / (segs as f64)
+            cvMeshVert(m, cx + rx * cos(ph), cy + ry * sin(ph) * cos(a), cz + rz * sin(ph) * sin(a), par0, par1)
+        }
+    }
+    for i in 0 to rings {
+        for k in 0 to segs {
+            let k1: i32 = (k + 1) % segs
+            let a: i32 = v0 + i * segs + k
+            let b: i32 = v0 + (i + 1) * segs + k
+            let c: i32 = v0 + (i + 1) * segs + k1
+            let d: i32 = v0 + i * segs + k1
+            cvPrimTri(m, a, b, c, mat)
+            cvPrimTri(m, a, c, d, mat)
+        }
+    }
+    cvMeshRangeFix(m, t0, m.nt)
+}
+
+# A sector of a ring about z: radii r0 to r1, heights z0 to z1, angles a0 to a1, closed with end caps.
+export function cvPrimSector(m: ptr<CvMesh>, r0: f64, r1: f64, z0: f64, z1: f64, a0: f64, a1: f64, segs: i32, mat: i32) -> void {
+    let v0: i32 = m.nv
+    for k in 0 to segs + 1 {
+        let a: f64 = a0 + (a1 - a0) * (k as f64) / (segs as f64)
+        let c: f64 = cos(a)
+        let s: f64 = sin(a)
+        cvMeshVert(m, r0 * c, r0 * s, z0, 0.0, 0.0)
+        cvMeshVert(m, r1 * c, r1 * s, z0, 0.0, 0.0)
+        cvMeshVert(m, r1 * c, r1 * s, z1, 0.0, 0.0)
+        cvMeshVert(m, r0 * c, r0 * s, z1, 0.0, 0.0)
+    }
+    let am: f64 = 0.5 * (a0 + a1)
+    let rm: f64 = 0.5 * (r0 + r1)
+    let cx: f64 = rm * cos(am)
+    let cy: f64 = rm * sin(am)
+    let cz: f64 = 0.5 * (z0 + z1)
+    for k in 0 to segs {
+        for e in 0 to 4 {
+            let e1: i32 = (e + 1) % 4
+            let a: i32 = v0 + k * 4 + e
+            let b: i32 = v0 + (k + 1) * 4 + e
+            let c: i32 = v0 + (k + 1) * 4 + e1
+            let d: i32 = v0 + k * 4 + e1
+            cvPrimTriOut(m, a, b, c, mat, cx, cy, cz)
+            cvPrimTriOut(m, a, c, d, mat, cx, cy, cz)
+        }
+    }
+    for e in 0 to 2 {
+        let mut base: i32 = v0
+        if e == 1 {
+            base = v0 + segs * 4
+        }
+        cvPrimTriOut(m, base, base + 1, base + 2, mat, cx, cy, cz)
+        cvPrimTriOut(m, base, base + 2, base + 3, mat, cx, cy, cz)
+    }
+}
+
+# Appends a triangle oriented so that its normal points away from the point (cx, cy, cz).
+export function cvPrimTriOut(m: ptr<CvMesh>, a: i32, b: i32, c: i32, mat: i32, cx: f64, cy: f64, cz: f64) -> void {
+    let e1x: f64 = (m.pos[b * 3] - m.pos[a * 3]) as f64
+    let e1y: f64 = (m.pos[b * 3 + 1] - m.pos[a * 3 + 1]) as f64
+    let e1z: f64 = (m.pos[b * 3 + 2] - m.pos[a * 3 + 2]) as f64
+    let e2x: f64 = (m.pos[c * 3] - m.pos[a * 3]) as f64
+    let e2y: f64 = (m.pos[c * 3 + 1] - m.pos[a * 3 + 1]) as f64
+    let e2z: f64 = (m.pos[c * 3 + 2] - m.pos[a * 3 + 2]) as f64
+    let nx: f64 = e1y * e2z - e1z * e2y
+    let ny: f64 = e1z * e2x - e1x * e2z
+    let nz: f64 = e1x * e2y - e1y * e2x
+    let px: f64 = (m.pos[a * 3] as f64) - cx
+    let py: f64 = (m.pos[a * 3 + 1] as f64) - cy
+    let pz: f64 = (m.pos[a * 3 + 2] as f64) - cz
+    if nx * px + ny * py + nz * pz >= 0.0 {
+        cvPrimTri(m, a, b, c, mat)
+    } else {
+        cvPrimTri(m, a, c, b, mat)
+    }
+}
+
+# Applies x' = r x + t to the vertices v0 to v1 (positions only). r is row major.
+export function cvPrimTransform(m: ptr<CvMesh>, v0: i32, v1: i32, r: ptr<f64>, tx: f64, ty: f64, tz: f64) -> void {
+    for i in v0 to v1 {
+        let x: f64 = m.pos[i * 3] as f64
+        let y: f64 = m.pos[i * 3 + 1] as f64
+        let z: f64 = m.pos[i * 3 + 2] as f64
+        m.pos[i * 3] = (r[0] * x + r[1] * y + r[2] * z + tx) as f32
+        m.pos[i * 3 + 1] = (r[3] * x + r[4] * y + r[5] * z + ty) as f32
+        m.pos[i * 3 + 2] = (r[6] * x + r[7] * y + r[8] * z + tz) as f32
+    }
+}

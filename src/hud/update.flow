@@ -1,0 +1,174 @@
+# @module hud.update
+# The per frame state update: the clock, the damped needles, the redline and shift timers, the
+# histories and the fuel average. hud_draw calls it once per frame before drawing. Names carry a
+# hud prefix.
+
+import hud.draw { HudDisplay, hdClampF, hdMinF, hdMaxF, hdAbsF }
+import hud.state { HudState, HUD_HIST_N, HUD_HIST_RATE, HUD_HIST_CH, HUD_GHIST_N, HUD_FT_N, HUD_FADE_N, HUD_CH_SPEED, HUD_CH_THROTTLE, HUD_CH_BRAKE, HUD_CH_STEER, HUD_CH_FZ0 }
+import hud.config { HudConfig }
+import hud.telemetry { HudTelemetry, hudHave, hudWheel, HUD_WHEEL_FZ }
+import hud.ui { hudSpring, hudSpeedOut, HUD_G }
+
+# Clear every history and timer, used when the telemetry clock jumps back or the layout changes.
+export function hudResetHistory(s: ptr<HudState>) -> void {
+    s.hCount = 0
+    s.hHead = 0
+    s.gCount = 0
+    s.gHead = 0
+    s.peakMag = 0.0
+    s.fuelKg = 0.0
+    s.distM = 0.0
+}
+
+function hudHave2(a: f64) -> f64 {
+    if a == a {
+        return a
+    }
+    return 0.0
+}
+
+export function hudUpdate(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    # time step from the telemetry clock; 1/60 s when the clock is missing or does not advance
+    let mut dt: f64 = 1.0 / 60.0
+    if hudHave(t.time_s) {
+        if s.lastTime > -1.0e29 {
+            let raw: f64 = t.time_s - s.lastTime
+            if raw > 0.0 and raw <= 0.5 {
+                dt = raw
+            } elif raw < -0.5 {
+                hudResetHistory(s)
+            }
+        }
+        s.lastTime = t.time_s
+    }
+    dt = hdClampF(dt, 0.0005, 0.1)
+    let first: bool = s.frames == 0
+    s.dt = dt
+    s.t = s.t + dt
+    s.frames = s.frames + 1
+    if c.layout != s.layout {
+        for i in 0 to HUD_FADE_N step 1 {
+            s.fade[i] = 0.0
+        }
+        s.layout = c.layout
+    }
+    # needles
+    let damp: f64 = c.needle_damping
+    let rpmT: f64 = hudHave2(t.rpm)
+    let spdT: f64 = hdMaxF(hudSpeedOut(c, hudHave2(t.speed_ms)), 0.0)
+    let strT: f64 = hudHave2(t.steer_wheel_rad)
+    if first or damp <= 0.0 {
+        s.rpmV = rpmT
+        s.spdV = spdT
+        s.steerV = strT
+        s.rpmVel = 0.0
+        s.spdVel = 0.0
+        s.steerVel = 0.0
+    } else {
+        hudSpring(&s.rpmV, &s.rpmVel, rpmT, dt, 26.0 / damp, 0.78)
+        hudSpring(&s.spdV, &s.spdVel, spdT, dt, 16.0 / damp, 1.0)
+        hudSpring(&s.steerV, &s.steerVel, strT, dt, 22.0 / damp, 0.9)
+    }
+    if s.rpmV < 0.0 {
+        s.rpmV = 0.0
+    }
+    # delta bar follows with a time constant of 0.15 s
+    if hudHave(t.delta_s) {
+        let k: f64 = 1.0 - exp(-dt / 0.15)
+        s.deltaV = s.deltaV + (t.delta_s - s.deltaV) * k
+    } else {
+        s.deltaV = 0.0
+    }
+    # redline flash and shift light timers
+    if hudHave(t.rpm) and hudHave(t.rpm_redline) and s.rpmV >= t.rpm_redline {
+        s.redlineT = s.redlineT + dt
+    } else {
+        s.redlineT = 0.0
+    }
+    s.shiftT = s.shiftT + dt
+    if hudHave(t.rpm) and hudHave(t.rpm_shift) and t.rpm >= t.rpm_shift {
+        s.shiftHold = 0.2
+    } else {
+        s.shiftHold = hdMaxF(0.0, s.shiftHold - dt)
+    }
+    s.blinkT = s.blinkT + dt
+    # g trail, peak marker and time series, sampled at HUD_HIST_RATE
+    s.gSampleT = s.gSampleT + dt
+    s.hSampleT = s.hSampleT + dt
+    s.peakAge = s.peakAge + dt
+    if hudHave(t.accel_lat_ms2) and hudHave(t.accel_long_ms2) {
+        let gx: f64 = -t.accel_lat_ms2 / HUD_G
+        let gy: f64 = -t.accel_long_ms2 / HUD_G
+        let mag: f64 = sqrt(gx * gx + gy * gy)
+        if mag >= s.peakMag or s.peakAge > 5.0 {
+            s.peakMag = mag
+            s.peakX = gx
+            s.peakY = gy
+            s.peakAge = 0.0
+        }
+    }
+    let period: f64 = 1.0 / HUD_HIST_RATE
+    if s.gSampleT >= period {
+        s.gSampleT = s.gSampleT - period
+        if s.gSampleT > period {
+            s.gSampleT = 0.0
+        }
+        s.gHist[2 * s.gHead] = hudHave2(t.accel_lat_ms2)
+        s.gHist[2 * s.gHead + 1] = hudHave2(t.accel_long_ms2)
+        s.gHead = (s.gHead + 1) % HUD_GHIST_N
+        if s.gCount < HUD_GHIST_N {
+            s.gCount = s.gCount + 1
+        }
+    }
+    if s.hSampleT >= period {
+        s.hSampleT = s.hSampleT - period
+        if s.hSampleT > period {
+            s.hSampleT = 0.0
+        }
+        hudPushSample(s, t)
+    }
+    # fuel and distance for the average
+    if hudHave(t.fuel_used_kg) {
+        s.fuelKg = t.fuel_used_kg
+    } elif hudHave(t.fuel_rate_kgs) {
+        s.fuelKg = s.fuelKg + t.fuel_rate_kgs * dt
+    }
+    if hudHave(t.trip_m) {
+        s.distM = t.trip_m
+    } elif hudHave(t.speed_ms) {
+        s.distM = s.distM + hdAbsF(t.speed_ms) * dt
+    }
+    # frame time history for the debug panel
+    let mut ft: f64 = dt * 1000.0
+    if hudHave(t.frame_ms) {
+        ft = t.frame_ms
+    }
+    s.ftHist[s.ftHead] = ft
+    s.ftHead = (s.ftHead + 1) % HUD_FT_N
+    # the largest tire load seen, with headroom, scales the load bars
+    for i in 0 to 4 step 1 {
+        let fz: f64 = hudWheel(t, HUD_WHEEL_FZ, i)
+        if hudHave(fz) and fz * 1.15 > s.fzMax {
+            s.fzMax = fz * 1.15
+        }
+    }
+}
+
+function hudPushSample(s: ptr<HudState>, t: ptr<HudTelemetry>) -> void {
+    let h: i32 = s.hHead
+    let mut lock: f64 = 7.85
+    if hudHave(t.steer_lock_rad) and t.steer_lock_rad > 0.1 {
+        lock = t.steer_lock_rad
+    }
+    s.hist[HUD_CH_SPEED * HUD_HIST_N + h] = hdMaxF(hudHave2(t.speed_ms), 0.0)
+    s.hist[HUD_CH_THROTTLE * HUD_HIST_N + h] = hudHave2(t.throttle)
+    s.hist[HUD_CH_BRAKE * HUD_HIST_N + h] = hudHave2(t.brake)
+    s.hist[HUD_CH_STEER * HUD_HIST_N + h] = hdClampF(hudHave2(t.steer_wheel_rad) / lock, -1.0, 1.0)
+    for i in 0 to 4 step 1 {
+        s.hist[(HUD_CH_FZ0 + i) * HUD_HIST_N + h] = hudHave2(hudWheel(t, HUD_WHEEL_FZ, i))
+    }
+    s.hHead = (h + 1) % HUD_HIST_N
+    if s.hCount < HUD_HIST_N {
+        s.hCount = s.hCount + 1
+    }
+}

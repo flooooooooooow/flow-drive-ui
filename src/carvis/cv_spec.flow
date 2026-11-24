@@ -1,0 +1,407 @@
+# @module carvis.cv_spec
+# What the body generator is told about the car: the dimensions that come from the vehicle model and the
+# style tables that give each body its shape.
+#
+# The vehicle presets give the wheelbase, the track, the tyre radius and width, the hub height and the
+# ground height. They do not give an overall length, width or height, so those come from the style: the
+# overhangs are fixed fractions of the wheelbase, the width is the track plus the tyre width plus a margin
+# for the arches, and the height is a property of the style. Every number that is not read from the
+# vehicle model is a named constant in this file.
+#
+# Side profiles are tables of (u, h) knots. u is metres from the tail of the canonical car (wheelbase
+# 2.60 m) and h is height above the ground. cvRemap maps u to the actual car piecewise linearly, so the
+# axles stay on the axle positions of the vehicle model whatever its wheelbase.
+#
+# Frame: x forward, y up, z right, origin at the centre of mass. Names carry a cv prefix.
+
+import vehicle.hifi { HvParams }
+import carvis.cv_util { cvPchip, cvAllocF }
+
+export const CV_SEDAN: i32 = 0
+export const CV_HATCH: i32 = 1
+export const CV_COUPE: i32 = 2
+export const CV_SUV: i32 = 3
+export const CV_NSTYLES: i32 = 4
+
+export struct CvSpec {
+    style: i32,
+    wheelbase: f64,
+    xRear: f64,
+    xFront: f64,
+    track: f64,
+    tyreR: f64,
+    tyreW: f64,
+    rimR: f64,
+    hubY: f64,
+    groundY: f64,
+    xTail: f64,
+    xNose: f64,
+    length: f64,
+    width: f64,
+    height: f64
+}
+
+export function cvStyleName(style: i32) -> string {
+    if style == CV_SEDAN {
+        return "sedan"
+    }
+    if style == CV_HATCH {
+        return "hatch"
+    }
+    if style == CV_COUPE {
+        return "coupe"
+    }
+    return "suv"
+}
+
+# Canonical numbers of a style, written to out:
+# 0 rear overhang, 1 front overhang, 2 height, 3 roof half width as a fraction of the half width,
+# 4 rear rounded zone length, 5 front rounded zone length, 6 extra width margin, 7 arch gap, 8 flank
+# bulge, 9 crown of the hood and boot above the belt line.
+export function cvStyleNumbers(style: i32, out: ptr<f64>) -> void {
+    if style == CV_SEDAN {
+        out[0] = 1.05
+        out[1] = 0.95
+        out[2] = 1.455
+        out[3] = 0.80
+        out[4] = 1.00
+        out[5] = 1.15
+        out[6] = 0.06
+        out[7] = 0.035
+        out[8] = 0.012
+        out[9] = 0.035
+    }
+    if style == CV_HATCH {
+        out[0] = 0.72
+        out[1] = 0.85
+        out[2] = 1.505
+        out[3] = 0.82
+        out[4] = 0.80
+        out[5] = 0.95
+        out[6] = 0.06
+        out[7] = 0.035
+        out[8] = 0.012
+        out[9] = 0.030
+    }
+    if style == CV_COUPE {
+        out[0] = 0.98
+        out[1] = 0.92
+        out[2] = 1.345
+        out[3] = 0.76
+        out[4] = 1.05
+        out[5] = 1.25
+        out[6] = 0.08
+        out[7] = 0.030
+        out[8] = 0.016
+        out[9] = 0.040
+    }
+    if style == CV_SUV {
+        out[0] = 0.92
+        out[1] = 0.92
+        out[2] = 1.72
+        out[3] = 0.85
+        out[4] = 0.90
+        out[5] = 1.00
+        out[6] = 0.10
+        out[7] = 0.055
+        out[8] = 0.010
+        out[9] = 0.030
+    }
+}
+
+export function cvSpecBuild(style: i32, wheelbase: f64, xRear: f64, track: f64, tyreR: f64, tyreW: f64, rimR: f64, hubY: f64, groundY: f64) -> CvSpec {
+    let mut n: array<f64, 12> = []
+    let np: ptr<f64> = n
+    cvStyleNumbers(style, np)
+    let xTail: f64 = xRear - np[0] * 1.0
+    let xNose: f64 = xRear + wheelbase + np[1] * 1.0
+    return CvSpec {
+        style: style, wheelbase: wheelbase, xRear: xRear, xFront: xRear + wheelbase, track: track, tyreR: tyreR, tyreW: tyreW, rimR: rimR,
+        hubY: hubY, groundY: groundY, xTail: xTail, xNose: xNose, length: xNose - xTail,
+        width: track + tyreW + np[6], height: np[2]
+    }
+}
+
+# The spec of a style for the car of an HvParams: axle positions, track, tyre and ground from the
+# design pose of the linkage. The tyre radius is the loaded rolling radius of the linkage (rho), so the tyre
+# sits on the ground at the design pose.
+export function cvSpecFromParams(p: HvParams, style: i32) -> CvSpec {
+    let wb: f64 = p.k0.wc0.x - p.k2.wc0.x
+    let track: f64 = p.k1.wc0.z - p.k0.wc0.z
+    let hub: f64 = 0.5 * (p.k0.wc0.y + p.k2.wc0.y)
+    let ground: f64 = 0.0 - p.k0.cgHeight
+    return cvSpecBuild(style, wb, p.k2.wc0.x, track, p.k0.rho, 0.205, p.tire.rimRadius, hub, ground)
+}
+
+# Canonical axle positions of a style: rear axle u and front axle u.
+export function cvCanonRear(style: i32) -> f64 {
+    let mut n: array<f64, 12> = []
+    let np: ptr<f64> = n
+    cvStyleNumbers(style, np)
+    return np[0]
+}
+
+export function cvCanonLength(style: i32) -> f64 {
+    let mut n: array<f64, 12> = []
+    let np: ptr<f64> = n
+    cvStyleNumbers(style, np)
+    return np[0] + 2.6 + np[1]
+}
+
+# Canonical u to actual u (metres from the tail of this car).
+export function cvRemap(s: CvSpec, u0: f64) -> f64 {
+    let r0: f64 = cvCanonRear(s.style)
+    let l0: f64 = cvCanonLength(s.style)
+    let oR: f64 = s.xRear - s.xTail
+    let oF: f64 = s.xNose - s.xFront
+    if u0 <= r0 {
+        return u0 * oR / r0
+    }
+    if u0 >= r0 + 2.6 {
+        return oR + s.wheelbase + (u0 - r0 - 2.6) * oF / (l0 - r0 - 2.6)
+    }
+    return oR + (u0 - r0) * s.wheelbase / 2.6
+}
+
+# Actual u to canonical u.
+export function cvUnmap(s: CvSpec, u: f64) -> f64 {
+    let r0: f64 = cvCanonRear(s.style)
+    let l0: f64 = cvCanonLength(s.style)
+    let oR: f64 = s.xRear - s.xTail
+    let oF: f64 = s.xNose - s.xFront
+    if u <= oR {
+        return u * r0 / oR
+    }
+    if u >= oR + s.wheelbase {
+        return r0 + 2.6 + (u - oR - s.wheelbase) * (l0 - r0 - 2.6) / oF
+    }
+    return r0 + (u - oR) * 2.6 / s.wheelbase
+}
+
+# Fills knot tables. kind 0 is the top line (the centre line of the roof, hood and boot), 1 the belt line,
+# 2 the underbody. Returns the number of knots. Heights are above the ground.
+export function cvKnots(style: i32, kind: i32, xs: ptr<f64>, ys: ptr<f64>) -> i32 {
+    let mut t: array<f64, 40> = []
+    let tp: ptr<f64> = t
+    let mut n: i32 = 0
+    if style == CV_SEDAN {
+        if kind == 0 {
+            n = 18
+            let d: array<f64, 36> = [0.00, 0.80, 0.10, 0.90, 0.30, 0.955, 0.70, 0.99, 1.10, 1.00, 1.40, 1.17, 1.70, 1.35, 1.95, 1.43, 2.20, 1.455,
+                                     2.60, 1.455, 2.90, 1.43, 3.20, 1.27, 3.45, 1.01, 3.60, 0.99, 3.95, 0.97, 4.30, 0.90, 4.50, 0.82, 4.60, 0.70]
+            for i in 0 to 36 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 1 {
+            n = 5
+            let d: array<f64, 10> = [0.0, 0.88, 1.0, 0.99, 2.0, 0.995, 3.4, 0.97, 4.6, 0.80]
+            for i in 0 to 10 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 2 {
+            n = 8
+            let d: array<f64, 16> = [0.0, 0.40, 0.20, 0.27, 0.45, 0.18, 1.0, 0.15, 3.6, 0.15, 4.1, 0.17, 4.4, 0.26, 4.6, 0.36]
+            for i in 0 to 16 {
+                tp[i] = d[i]
+            }
+        }
+    }
+    if style == CV_HATCH {
+        if kind == 0 {
+            n = 14
+            let d: array<f64, 28> = [0.00, 0.96, 0.12, 1.08, 0.35, 1.30, 0.65, 1.44, 1.00, 1.495, 1.60, 1.505, 2.30, 1.49, 2.65, 1.43, 2.95, 1.25,
+                                     3.15, 1.02, 3.30, 0.99, 3.65, 0.93, 3.95, 0.85, 4.17, 0.72]
+            for i in 0 to 28 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 1 {
+            n = 5
+            let d: array<f64, 10> = [0.0, 0.90, 1.0, 0.98, 2.2, 0.985, 3.1, 0.96, 4.17, 0.80]
+            for i in 0 to 10 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 2 {
+            n = 8
+            let d: array<f64, 16> = [0.0, 0.40, 0.15, 0.28, 0.35, 0.18, 0.8, 0.15, 3.2, 0.15, 3.6, 0.17, 3.95, 0.26, 4.17, 0.36]
+            for i in 0 to 16 {
+                tp[i] = d[i]
+            }
+        }
+    }
+    if style == CV_COUPE {
+        if kind == 0 {
+            n = 17
+            let d: array<f64, 34> = [0.00, 0.80, 0.10, 0.90, 0.30, 0.955, 0.75, 0.985, 1.20, 1.00, 1.55, 1.12, 1.85, 1.26, 2.15, 1.335, 2.45, 1.345,
+                                     2.75, 1.33, 3.00, 1.22, 3.35, 1.02, 3.50, 0.985, 3.85, 0.96, 4.20, 0.88, 4.38, 0.80, 4.50, 0.68]
+            for i in 0 to 34 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 1 {
+            n = 5
+            let d: array<f64, 10> = [0.0, 0.88, 1.0, 0.97, 2.0, 0.97, 3.3, 0.95, 4.5, 0.78]
+            for i in 0 to 10 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 2 {
+            n = 8
+            let d: array<f64, 16> = [0.0, 0.38, 0.20, 0.25, 0.45, 0.16, 1.0, 0.13, 3.5, 0.13, 4.0, 0.15, 4.3, 0.24, 4.5, 0.34]
+            for i in 0 to 16 {
+                tp[i] = d[i]
+            }
+        }
+    }
+    if style == CV_SUV {
+        if kind == 0 {
+            n = 14
+            let d: array<f64, 28> = [0.00, 0.95, 0.12, 1.20, 0.30, 1.46, 0.55, 1.66, 0.80, 1.715, 1.80, 1.72, 2.60, 1.70, 2.95, 1.62, 3.25, 1.30,
+                                     3.52, 1.10, 3.60, 1.08, 3.95, 1.05, 4.25, 0.98, 4.44, 0.85]
+            for i in 0 to 28 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 1 {
+            n = 5
+            let d: array<f64, 10> = [0.0, 0.98, 1.0, 1.10, 2.0, 1.12, 3.4, 1.08, 4.44, 0.95]
+            for i in 0 to 10 {
+                tp[i] = d[i]
+            }
+        }
+        if kind == 2 {
+            n = 8
+            let d: array<f64, 16> = [0.0, 0.55, 0.15, 0.42, 0.40, 0.27, 0.8, 0.22, 3.7, 0.22, 4.1, 0.26, 4.3, 0.40, 4.44, 0.50]
+            for i in 0 to 16 {
+                tp[i] = d[i]
+            }
+        }
+    }
+    for i in 0 to n {
+        xs[i] = tp[i * 2]
+        ys[i] = tp[i * 2 + 1]
+    }
+    return n
+}
+
+# Height above the ground of a profile at the actual u of the car.
+export function cvProfile(s: CvSpec, kind: i32, u: f64) -> f64 {
+    let xs: ptr<f64> = cvAllocF(24)
+    let ys: ptr<f64> = cvAllocF(24)
+    let n: i32 = cvKnots(s.style, kind, xs, ys)
+    return cvPchip(xs, ys, n, cvUnmap(s, u))
+}
+
+function cvQuad(d: ptr<f64>, u0: f64, v0: f64, u1: f64, v1: f64, u2: f64, v2: f64, u3: f64, v3: f64) -> void {
+    d[0] = u0
+    d[1] = v0
+    d[2] = u1
+    d[3] = v1
+    d[4] = u2
+    d[5] = v2
+    d[6] = u3
+    d[7] = v3
+}
+
+const CV_VLO: f64 = 0.722
+const CV_VHI: f64 = 0.852
+const CV_VRE: f64 = 0.884
+
+# Windows as quads in the surface parameters (u in metres from the tail, v in 0 to 1 round the half
+# section, 0 at the underbody centre and 1 at the roof centre). k selects a window. out receives four
+# corners (u, v) in order: lower front, upper front, upper rear, lower rear, in canonical u (not remapped).
+# Returns false past the last window. The mesh and the shader read the same table.
+export function cvWindowTable(style: i32, k: i32, d: ptr<f64>) -> bool {
+    if style == CV_SEDAN {
+        if k == 0 {
+            cvQuad(d, 3.26, CV_VLO, 2.98, CV_VHI, 2.33, CV_VHI, 2.34, CV_VLO)
+            return true
+        }
+        if k == 1 {
+            cvQuad(d, 2.22, CV_VLO, 2.20, CV_VHI, 1.72, CV_VHI, 1.46, CV_VLO)
+            return true
+        }
+        if k == 2 {
+            cvQuad(d, 3.42, CV_VRE, 3.42, 1.01, 2.97, 1.01, 2.97, CV_VRE)
+            return true
+        }
+        if k == 3 {
+            cvQuad(d, 1.92, CV_VRE, 1.92, 1.01, 1.14, 1.01, 1.14, CV_VRE)
+            return true
+        }
+    }
+    if style == CV_HATCH {
+        if k == 0 {
+            cvQuad(d, 3.08, CV_VLO, 2.80, CV_VHI, 2.14, CV_VHI, 2.16, CV_VLO)
+            return true
+        }
+        if k == 1 {
+            cvQuad(d, 2.04, CV_VLO, 2.02, CV_VHI, 1.40, CV_VHI, 1.36, CV_VLO)
+            return true
+        }
+        if k == 2 {
+            cvQuad(d, 3.26, CV_VRE, 3.26, 1.01, 2.82, 1.01, 2.82, CV_VRE)
+            return true
+        }
+        if k == 3 {
+            cvQuad(d, 0.92, CV_VRE, 0.92, 1.01, 0.30, 1.01, 0.30, CV_VRE)
+            return true
+        }
+        if k == 4 {
+            cvQuad(d, 1.28, CV_VLO, 1.28, CV_VHI, 0.94, CV_VHI, 0.78, CV_VLO)
+            return true
+        }
+    }
+    if style == CV_COUPE {
+        if k == 0 {
+            cvQuad(d, 3.18, CV_VLO, 2.88, CV_VHI, 1.92, CV_VHI, 1.78, CV_VLO)
+            return true
+        }
+        if k == 1 {
+            cvQuad(d, 3.30, CV_VRE, 3.30, 1.01, 2.84, 1.01, 2.84, CV_VRE)
+            return true
+        }
+        if k == 2 {
+            cvQuad(d, 1.98, CV_VRE, 1.98, 1.01, 1.62, 1.01, 1.62, CV_VRE)
+            return true
+        }
+    }
+    if style == CV_SUV {
+        if k == 0 {
+            cvQuad(d, 3.22, CV_VLO, 2.96, CV_VHI, 2.30, CV_VHI, 2.32, CV_VLO)
+            return true
+        }
+        if k == 1 {
+            cvQuad(d, 2.20, CV_VLO, 2.18, CV_VHI, 1.50, CV_VHI, 1.40, CV_VLO)
+            return true
+        }
+        if k == 2 {
+            cvQuad(d, 1.30, CV_VLO, 1.30, CV_VHI, 0.70, CV_VHI, 0.62, CV_VLO)
+            return true
+        }
+        if k == 3 {
+            cvQuad(d, 3.46, CV_VRE, 3.46, 1.01, 2.96, 1.01, 2.96, CV_VRE)
+            return true
+        }
+        if k == 4 {
+            cvQuad(d, 0.64, CV_VRE, 0.64, 1.01, 0.34, 1.01, 0.34, CV_VRE)
+            return true
+        }
+    }
+    return false
+}
+
+# The same table with u mapped to this car.
+export function cvStyleWindow(s: CvSpec, k: i32, out: ptr<f64>) -> bool {
+    if !cvWindowTable(s.style, k, out) {
+        return false
+    }
+    out[0] = cvRemap(s, out[0])
+    out[2] = cvRemap(s, out[2])
+    out[4] = cvRemap(s, out[4])
+    out[6] = cvRemap(s, out[6])
+    return true
+}

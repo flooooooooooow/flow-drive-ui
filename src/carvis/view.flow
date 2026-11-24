@@ -1,0 +1,193 @@
+# @module carvis.view
+# Draws the simulated car into the triangle soups: body, cabin, lamps and four wheels from the
+# vehicle state, and a shadow patch that follows the ground under it.
+
+import render.raster { rr_pack_rgb }
+import vehicle.vmath { Vec3d, Quatd, vec, vadd, qrotate, qaxis, qmul }
+import vehicle.vehicle { VehicleParams, VehicleState, cornerX, cornerZ, getCorner }
+import vehicle.suspension { CornerState }
+import world.terrain { wtHeight }
+import world.soup { wuReset, wuVert, wuTri, wuQuad, wuLit, wuSubmit, WU_CAR, WU_SHADE }
+
+const WHEEL_SIDES: i32 = 12
+
+function wcvBoxFace(pos: Vec3d, q: Quatd, c: Vec3d, h: Vec3d, ax: i32, sgn: f64, r: f64, g: f64, b: f64) -> void {
+    # The face whose outward normal is sgn along body axis ax (0 x, 1 y, 2 z). The two tangent
+    # axes are ordered so that the corners run counter-clockwise seen from outside.
+    let mut hv: array<f64, 3> = [h.x, h.y, h.z]
+    let mut cv: array<f64, 3> = [c.x, c.y, c.z]
+    let mut i1: i32 = 1
+    let mut i2: i32 = 2
+    if ax == 1 {
+        i1 = 2
+        i2 = 0
+    }
+    if ax == 2 {
+        i1 = 0
+        i2 = 1
+    }
+    if sgn < 0.0 {
+        let t: i32 = i1
+        i1 = i2
+        i2 = t
+    }
+    cv[ax] = cv[ax] + sgn * hv[ax]
+    let mut pts: array<f64, 12> = []
+    for k in 0 to 4 {
+        let mut s1: f64 = -1.0
+        let mut s2: f64 = -1.0
+        if k == 1 {
+            s1 = 1.0
+        }
+        if k == 2 {
+            s1 = 1.0
+            s2 = 1.0
+        }
+        if k == 3 {
+            s2 = 1.0
+        }
+        let mut pv: array<f64, 3> = [cv[0], cv[1], cv[2]]
+        pv[i1] = pv[i1] + s1 * hv[i1]
+        pv[i2] = pv[i2] + s2 * hv[i2]
+        let w: Vec3d = vadd(pos, qrotate(q, vec(pv[0], pv[1], pv[2])))
+        pts[k * 3] = w.x
+        pts[k * 3 + 1] = w.y
+        pts[k * 3 + 2] = w.z
+    }
+    let mut nv: array<f64, 3> = [0.0, 0.0, 0.0]
+    nv[ax] = sgn
+    let nw: Vec3d = qrotate(q, vec(nv[0], nv[1], nv[2]))
+    let col: u32 = wuLit(r, g, b, nw.x, nw.y, nw.z)
+    wuQuad(WU_CAR, pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10], pts[11], col)
+}
+
+function wcvBox(pos: Vec3d, q: Quatd, c: Vec3d, h: Vec3d, r: f64, g: f64, b: f64) -> void {
+    wcvBoxFace(pos, q, c, h, 0, 1.0, r, g, b)
+    wcvBoxFace(pos, q, c, h, 0, -1.0, r, g, b)
+    wcvBoxFace(pos, q, c, h, 1, 1.0, r * 1.05, g * 1.05, b * 1.05)
+    wcvBoxFace(pos, q, c, h, 1, -1.0, r * 0.5, g * 0.5, b * 0.5)
+    wcvBoxFace(pos, q, c, h, 2, 1.0, r, g, b)
+    wcvBoxFace(pos, q, c, h, 2, -1.0, r, g, b)
+}
+
+function wcvLamp(pos: Vec3d, q: Quatd, c: Vec3d, h: Vec3d, r: f64, g: f64, b: f64) -> void {
+    let p: Vec3d = vadd(pos, qrotate(q, c))
+    let col: u32 = rr_pack_rgb(r as f32, g as f32, b as f32)
+    let sx: f64 = h.x
+    let sy: f64 = h.y
+    let sz: f64 = h.z
+    # two quads facing along the car axis, front and back are drawn by the caller's choice of sign
+    let a: Vec3d = vadd(pos, qrotate(q, vec(c.x, c.y - sy, c.z - sz)))
+    let b2: Vec3d = vadd(pos, qrotate(q, vec(c.x, c.y - sy, c.z + sz)))
+    let c2: Vec3d = vadd(pos, qrotate(q, vec(c.x, c.y + sy, c.z + sz)))
+    let d: Vec3d = vadd(pos, qrotate(q, vec(c.x, c.y + sy, c.z - sz)))
+    wuQuad(WU_CAR, a.x, a.y, a.z, b2.x, b2.y, b2.z, c2.x, c2.y, c2.z, d.x, d.y, d.z, col)
+    wuQuad(WU_CAR, d.x, d.y, d.z, c2.x, c2.y, c2.z, b2.x, b2.y, b2.z, a.x, a.y, a.z, col)
+}
+
+function wcvWheelPoint(centre: Vec3d, q: Quatd, radius: f64, z: f64, k: i32, spin: f64) -> Vec3d {
+    let phi: f64 = 6.283185307179586 * (k as f64) / (WHEEL_SIDES as f64) - spin
+    return vadd(centre, qrotate(q, vec(radius * cos(phi), radius * sin(phi), z)))
+}
+
+function wcvWheel(centre: Vec3d, q: Quatd, radius: f64, hw: f64, spin: f64) -> void {
+    for k in 0 to WHEEL_SIDES {
+        let p0: Vec3d = wcvWheelPoint(centre, q, radius, hw, k, spin)
+        let p1: Vec3d = wcvWheelPoint(centre, q, radius, -hw, k, spin)
+        let p2: Vec3d = wcvWheelPoint(centre, q, radius, -hw, k + 1, spin)
+        let p3: Vec3d = wcvWheelPoint(centre, q, radius, hw, k + 1, spin)
+        let phi: f64 = 6.283185307179586 * ((k as f64) + 0.5) / (WHEEL_SIDES as f64) - spin
+        let nw: Vec3d = qrotate(q, vec(cos(phi), sin(phi), 0.0))
+        let mut tr: f64 = 0.06
+        if k % 2 == 0 {
+            tr = 0.12
+        }
+        let col: u32 = wuLit(tr, tr, tr * 1.1, nw.x, nw.y, nw.z)
+        wuQuad(WU_CAR, p0.x, p0.y, p0.z, p3.x, p3.y, p3.z, p2.x, p2.y, p2.z, p1.x, p1.y, p1.z, col)
+        # rim faces on both sides
+        let hubR: Vec3d = vadd(centre, qrotate(q, vec(0.0, 0.0, hw + 0.002)))
+        let hubL: Vec3d = vadd(centre, qrotate(q, vec(0.0, 0.0, -hw - 0.002)))
+        let a0: Vec3d = wcvWheelPoint(centre, q, radius * 0.72, hw + 0.002, k, spin)
+        let a1: Vec3d = wcvWheelPoint(centre, q, radius * 0.72, hw + 0.002, k + 1, spin)
+        let b0: Vec3d = wcvWheelPoint(centre, q, radius * 0.72, -hw - 0.002, k, spin)
+        let b1: Vec3d = wcvWheelPoint(centre, q, radius * 0.72, -hw - 0.002, k + 1, spin)
+        let mut rim: f64 = 0.25
+        if k % 2 == 0 {
+            rim = 0.78
+        }
+        let nr: Vec3d = qrotate(q, vec(0.0, 0.0, 1.0))
+        let cr: u32 = wuLit(rim, rim, rim * 1.02, nr.x, nr.y, nr.z)
+        let cl: u32 = wuLit(rim, rim, rim * 1.02, -nr.x, -nr.y, -nr.z)
+        let i0: i32 = wuVert(WU_CAR, hubR.x, hubR.y, hubR.z, cr)
+        let i1: i32 = wuVert(WU_CAR, a0.x, a0.y, a0.z, cr)
+        let i2: i32 = wuVert(WU_CAR, a1.x, a1.y, a1.z, cr)
+        wuTri(WU_CAR, i0, i2, i1)
+        let j0: i32 = wuVert(WU_CAR, hubL.x, hubL.y, hubL.z, cl)
+        let j1: i32 = wuVert(WU_CAR, b0.x, b0.y, b0.z, cl)
+        let j2: i32 = wuVert(WU_CAR, b1.x, b1.y, b1.z, cl)
+        wuTri(WU_CAR, j0, j1, j2)
+    }
+}
+
+# Adds the car to the soups and submits both. ackLeft and ackRight are the front wheel steer
+# angles, braking is the brake pedal in [0, 1], lamps is the headlamp level in [0, 1].
+export function wcvDraw(s: VehicleState, p: VehicleParams, ackLeft: f64, ackRight: f64, braking: f64, lamps: f64) -> void {
+    wuReset(WU_CAR)
+    wuReset(WU_SHADE)
+    let q: Quatd = s.orientation
+    let pos: Vec3d = s.position
+    wcvBox(pos, q, vec(0.0, 0.02, 0.0), vec(2.25, 0.28, 0.80), 0.78, 0.12, 0.10)
+    wcvBox(pos, q, vec(-0.25, 0.42, 0.0), vec(1.05, 0.22, 0.68), 0.10, 0.13, 0.20)
+    wcvBox(pos, q, vec(-0.25, 0.65, 0.0), vec(0.95, 0.04, 0.66), 0.78, 0.12, 0.10)
+    wcvBox(pos, q, vec(0.0, -0.20, 0.0), vec(2.2, 0.06, 0.74), 0.10, 0.10, 0.11)
+    let hl: f64 = 0.55 + 0.45 * lamps
+    wcvLamp(pos, q, vec(2.26, 0.04, 0.55), vec(0.0, 0.07, 0.17), hl, hl * 0.97, hl * 0.75)
+    wcvLamp(pos, q, vec(2.26, 0.04, -0.55), vec(0.0, 0.07, 0.17), hl, hl * 0.97, hl * 0.75)
+    let tl: f64 = 0.45 + 0.5 * braking + 0.1 * lamps
+    wcvLamp(pos, q, vec(-2.26, 0.08, 0.55), vec(0.0, 0.06, 0.20), tl, 0.03, 0.03)
+    wcvLamp(pos, q, vec(-2.26, 0.08, -0.55), vec(0.0, 0.06, 0.20), tl, 0.03, 0.03)
+    for i in 0 to 4 {
+        let c: CornerState = getCorner(s, i)
+        let r: Vec3d = qrotate(q, vec(cornerX(p, i), p.attachHeight, cornerZ(p, i)))
+        let attach: Vec3d = vadd(pos, r)
+        let hub: Vec3d = vec(attach.x, c.hubHeight, attach.z)
+        let mut steer: f64 = 0.0
+        if i == 0 {
+            steer = ackLeft
+        }
+        if i == 1 {
+            steer = ackRight
+        }
+        let wq: Quatd = qmul(q, qaxis(vec(0.0, 1.0, 0.0), steer))
+        wcvWheel(hub, wq, p.tire.radius, 0.13, c.spinAngle)
+    }
+    # Shadow: a grid under the car's footprint, each corner dropped onto the terrain. The grid is
+    # shifted away from the sun a little.
+    let f: Vec3d = qrotate(q, vec(1.0, 0.0, 0.0))
+    let rr: Vec3d = qrotate(q, vec(0.0, 0.0, 1.0))
+    let dark: u32 = 165 + 4278190080
+    let nx: i32 = 6
+    let nz: i32 = 2
+    let lenH: f64 = 2.4
+    let widH: f64 = 0.98
+    for a in 0 to nx {
+        for b in 0 to nz {
+            let u0: f64 = -lenH + 2.0 * lenH * (a as f64) / (nx as f64)
+            let u1: f64 = -lenH + 2.0 * lenH * ((a + 1) as f64) / (nx as f64)
+            let v0: f64 = -widH + 2.0 * widH * (b as f64) / (nz as f64)
+            let v1: f64 = -widH + 2.0 * widH * ((b + 1) as f64) / (nz as f64)
+            let x00: f64 = pos.x + f.x * u0 + rr.x * v0
+            let z00: f64 = pos.z + f.z * u0 + rr.z * v0
+            let x10: f64 = pos.x + f.x * u1 + rr.x * v0
+            let z10: f64 = pos.z + f.z * u1 + rr.z * v0
+            let x11: f64 = pos.x + f.x * u1 + rr.x * v1
+            let z11: f64 = pos.z + f.z * u1 + rr.z * v1
+            let x01: f64 = pos.x + f.x * u0 + rr.x * v1
+            let z01: f64 = pos.z + f.z * u0 + rr.z * v1
+            wuQuad(WU_SHADE, x00, wtHeight(x00, z00) + 0.05, z00, x01, wtHeight(x01, z01) + 0.05, z01, x11, wtHeight(x11, z11) + 0.05, z11,
+                   x10, wtHeight(x10, z10) + 0.05, z10, dark)
+        }
+    }
+    wuSubmit(WU_CAR, true, 0)
+    wuSubmit(WU_SHADE, true, 1)
+}

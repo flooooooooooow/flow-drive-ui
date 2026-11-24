@@ -1,0 +1,109 @@
+# @module carvis.cv_util
+# Scalar helpers shared by the car visuals modules: clamp, smoothstep, monotone cubic curves and raw
+# array allocation. Names carry a cv prefix because every module compiles into one C namespace.
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export function cvAllocF(n: i32) -> ptr<f64> {
+    return calloc(n as i64, 8) as ptr<f64>
+}
+
+export function cvAllocF32(n: i32) -> ptr<f32> {
+    return calloc(n as i64, 4) as ptr<f32>
+}
+
+export function cvAllocI(n: i32) -> ptr<i32> {
+    return calloc(n as i64, 4) as ptr<i32>
+}
+
+export function cvAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+export function cvMin(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function cvMax(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function cvClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function cvLerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+export function cvSmooth(a: f64, b: f64, x: f64) -> f64 {
+    let t: f64 = cvClamp((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+# Monotone piecewise cubic Hermite interpolation (Fritsch and Carlson, 1980) through the knots
+# (xs[i], ys[i]), xs increasing. Outside the knots the end values are held.
+export function cvPchip(xs: ptr<f64>, ys: ptr<f64>, n: i32, x: f64) -> f64 {
+    if x <= xs[0] {
+        return ys[0]
+    }
+    if x >= xs[n - 1] {
+        return ys[n - 1]
+    }
+    let mut k: i32 = 0
+    while k < n - 2 and x > xs[k + 1] {
+        k = k + 1
+    }
+    let h: f64 = xs[k + 1] - xs[k]
+    let d: f64 = (ys[k + 1] - ys[k]) / h
+    let m0: f64 = cvPchipSlope(xs, ys, n, k)
+    let m1: f64 = cvPchipSlope(xs, ys, n, k + 1)
+    let t: f64 = (x - xs[k]) / h
+    let t2: f64 = t * t
+    let t3: f64 = t2 * t
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * ys[k] + (t3 - 2.0 * t2 + t) * h * m0 + (-2.0 * t3 + 3.0 * t2) * ys[k + 1] + (t3 - t2) * h * m1
+}
+
+function cvPchipSlope(xs: ptr<f64>, ys: ptr<f64>, n: i32, i: i32) -> f64 {
+    if i == 0 {
+        return (ys[1] - ys[0]) / (xs[1] - xs[0])
+    }
+    if i == n - 1 {
+        return (ys[n - 1] - ys[n - 2]) / (xs[n - 1] - xs[n - 2])
+    }
+    let h0: f64 = xs[i] - xs[i - 1]
+    let h1: f64 = xs[i + 1] - xs[i]
+    let d0: f64 = (ys[i] - ys[i - 1]) / h0
+    let d1: f64 = (ys[i + 1] - ys[i]) / h1
+    if d0 * d1 <= 0.0 {
+        return 0.0
+    }
+    let w1: f64 = 2.0 * h1 + h0
+    let w2: f64 = h1 + 2.0 * h0
+    return (w1 + w2) / (w1 / d0 + w2 / d1)
+}
+
+# Deterministic hash to 0..1 from an integer.
+export function cvHash01(k: i32) -> f64 {
+    let mut x: u32 = (k as u32) * 747796405 + 2891336453
+    x = ((x >> ((x >> 28) + 4)) ^ x) * 277803737
+    x = (x >> 22) ^ x
+    return ((x & 16777215) as f64) / 16777216.0
+}

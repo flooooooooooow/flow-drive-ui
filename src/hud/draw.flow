@@ -1,0 +1,1093 @@
+# @module hud.draw
+# The 2D drawing layer of the HUD. Every primitive draws into an RGB8 framebuffer (width * height * 3
+# bytes, row 0 at the top, the format that gfx_blit_rgb takes) with analytic anti-aliasing, alpha
+# blending and a clip rectangle.
+#
+# Coordinates are logical points. A point is `scale * layout` device pixels, where `scale` is the
+# display scale (2 on a Retina display) and `layout` is a factor a layout may set. Widths and radii
+# scale the same way, so a HUD drawn at scale 2 is the same picture as at scale 1 with twice the
+# pixels. Angles are in radians with x = cx + r cos(a), y = cy + r sin(a) and y down, so a growing
+# angle turns clockwise on the screen.
+#
+# Coverage. A shape has a signed distance sd (device pixels, positive outside) at each pixel
+# centre. The coverage is clamp(0.5 - sd, 0, 1). For a straight edge that is exact for edges
+# parallel to the pixel grid and within 0.04 of the box filter for any angle. Axis-aligned
+# rectangles use exact area coverage. Filled polygons and glyph outlines use signed-area
+# accumulation, which is exact for any edge angle.
+#
+# Paint. `hdColor` sets a solid colour and alpha, `hdGradient` a linear gradient between two
+# colours with alphas. The paint, the global opacity and the brightness multiply into the final
+# alpha and colour. Names carry an hd prefix.
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function memset(p: ptr<void>, v: i32, n: i64) -> ptr<void>
+}
+
+export const HD_CAP_BUTT: i32 = 0
+export const HD_CAP_ROUND: i32 = 1
+
+const HD_PI: f64 = 3.141592653589793
+const HD_TWO_PI: f64 = 6.283185307179586
+
+# Glyph cache sizes. The hash table has HD_GC_SLOTS entries and the pool holds the coverage bytes.
+export const HD_GC_SLOTS: i32 = 4096
+export const HD_GC_POOL: i32 = 6291456
+
+export struct HudDisplay {
+    px: ptr<u8>,
+    w: i32,
+    h: i32,
+    scale: f64,
+    s: f64,
+    ox: f64,
+    oy: f64,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+    pr: f64,
+    pg: f64,
+    pb: f64,
+    pa: f64,
+    gm: i32,
+    grow: i32,
+    grr: i32,
+    grg: i32,
+    grb: i32,
+    gra: f64,
+    gx0: f64,
+    gy0: f64,
+    gdx: f64,
+    gdy: f64,
+    gr0: f64,
+    gg0: f64,
+    gb0: f64,
+    ga0: f64,
+    gr1: f64,
+    gg1: f64,
+    gb1: f64,
+    ga1: f64,
+    opacity: f64,
+    bright: f64,
+    sr: i32,
+    sg: i32,
+    sb: i32,
+    sa: f64,
+    acc: ptr<f64>,
+    accCap: i32,
+    gcKey: ptr<i32>,
+    gcOff: ptr<i32>,
+    gcInfo: ptr<i32>,
+    gcPool: ptr<u8>,
+    gcUsed: i32,
+    gcCount: i32,
+    pixelsDrawn: i64,
+    user: ptr<void>
+}
+
+# ---- small helpers -------------------------------------------------------------------------------
+
+export function hdMinF(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function hdMaxF(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function hdAbsF(a: f64) -> f64 {
+    if a < 0.0 {
+        return -a
+    }
+    return a
+}
+
+export function hdClampF(a: f64, lo: f64, hi: f64) -> f64 {
+    if a < lo {
+        return lo
+    }
+    if a > hi {
+        return hi
+    }
+    return a
+}
+
+export function hdMinI(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function hdMaxI(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function hdCeilI(v: f64) -> i32 {
+    let f: i32 = floor(v) as i32
+    if (f as f64) < v {
+        return f + 1
+    }
+    return f
+}
+
+function hdFloorI(v: f64) -> i32 {
+    return floor(v) as i32
+}
+
+export function hdRoundI(v: f64) -> i32 {
+    return floor(v + 0.5) as i32
+}
+
+# ---- display -------------------------------------------------------------------------------------
+
+# A display over an existing RGB8 buffer of w * h pixels. scale is device pixels per point.
+export function hdNew(px: ptr<u8>, w: i32, h: i32, scale: f64) -> ptr<HudDisplay> {
+    let d: ptr<HudDisplay> = calloc(1, sizeof<HudDisplay>()) as ptr<HudDisplay>
+    d.px = px
+    d.w = w
+    d.h = h
+    d.scale = scale
+    d.s = scale
+    d.ox = 0.0
+    d.oy = 0.0
+    d.cx0 = 0
+    d.cy0 = 0
+    d.cx1 = w
+    d.cy1 = h
+    d.opacity = 1.0
+    d.bright = 1.0
+    d.accCap = 1 << 20
+    d.acc = calloc(d.accCap as i64, 8) as ptr<f64>
+    d.gcKey = calloc(HD_GC_SLOTS as i64, 4) as ptr<i32>
+    d.gcOff = calloc(HD_GC_SLOTS as i64, 4) as ptr<i32>
+    d.gcInfo = calloc((HD_GC_SLOTS * 4) as i64, 4) as ptr<i32>
+    d.gcPool = calloc(HD_GC_POOL as i64, 1) as ptr<u8>
+    hdColor(d, 0xFFFFFF, 1.0)
+    return d
+}
+
+export function hdFree(d: ptr<HudDisplay>) -> void {
+    free(d.acc as ptr<void>)
+    free(d.gcKey as ptr<void>)
+    free(d.gcOff as ptr<void>)
+    free(d.gcInfo as ptr<void>)
+    free(d.gcPool as ptr<void>)
+    free(d as ptr<void>)
+}
+
+# Point the display at another buffer, for example after a window resize.
+export function hdResize(d: ptr<HudDisplay>, px: ptr<u8>, w: i32, h: i32, scale: f64) -> void {
+    d.px = px
+    d.w = w
+    d.h = h
+    d.scale = scale
+    d.s = scale
+    d.cx0 = 0
+    d.cy0 = 0
+    d.cx1 = w
+    d.cy1 = h
+    hdGlyphCacheClear(d)
+}
+
+export function hdGlyphCacheClear(d: ptr<HudDisplay>) -> void {
+    memset(d.gcKey as ptr<void>, 0, (HD_GC_SLOTS * 4) as i64)
+    d.gcUsed = 0
+    d.gcCount = 0
+}
+
+# Points to device pixels factor is scale * layout.
+export function hdLayoutScale(d: ptr<HudDisplay>, layout: f64) -> void {
+    d.s = d.scale * layout
+}
+
+export function hdOrigin(d: ptr<HudDisplay>, x: f64, y: f64) -> void {
+    d.ox = x
+    d.oy = y
+}
+
+# Clip rectangle in points, relative to the origin. It is intersected with the framebuffer.
+export function hdClip(d: ptr<HudDisplay>, x: f64, y: f64, w: f64, h: f64) -> void {
+    d.cx0 = hdMaxI(0, hdRoundI((x + d.ox) * d.s))
+    d.cy0 = hdMaxI(0, hdRoundI((y + d.oy) * d.s))
+    d.cx1 = hdMinI(d.w, hdRoundI((x + w + d.ox) * d.s))
+    d.cy1 = hdMinI(d.h, hdRoundI((y + h + d.oy) * d.s))
+}
+
+export function hdClipReset(d: ptr<HudDisplay>) -> void {
+    d.cx0 = 0
+    d.cy0 = 0
+    d.cx1 = d.w
+    d.cy1 = d.h
+}
+
+function hdUpdatePaint(d: ptr<HudDisplay>) -> void {
+    d.grow = -1
+    d.sr = hdRoundI(d.pr * d.bright)
+    d.sg = hdRoundI(d.pg * d.bright)
+    d.sb = hdRoundI(d.pb * d.bright)
+    d.sa = d.pa * d.opacity * 255.0
+}
+
+# Global opacity of everything drawn next, 0 to 1. Used for fades and the transparency setting.
+export function hdOpacity(d: ptr<HudDisplay>, o: f64) -> void {
+    d.opacity = hdClampF(o, 0.0, 1.0)
+    hdUpdatePaint(d)
+}
+
+# Colour multiplier, 0 to 1, applied to every paint colour. Night mode and auto brightness use it.
+export function hdBrightness(d: ptr<HudDisplay>, b: f64) -> void {
+    d.bright = hdClampF(b, 0.0, 1.0)
+    hdUpdatePaint(d)
+}
+
+# Solid paint, colour 0xRRGGBB and alpha 0 to 1.
+export function hdColor(d: ptr<HudDisplay>, rgb: i32, a: f64) -> void {
+    d.pr = ((rgb >> 16) & 255) as f64
+    d.pg = ((rgb >> 8) & 255) as f64
+    d.pb = (rgb & 255) as f64
+    d.pa = hdClampF(a, 0.0, 1.0)
+    d.gm = 0
+    hdUpdatePaint(d)
+}
+
+# Linear gradient from (x0, y0) with colour c0 and alpha a0 to (x1, y1) with c1 and a1, in points.
+# It stays the paint until the next hdColor.
+export function hdGradient(d: ptr<HudDisplay>, x0: f64, y0: f64, x1: f64, y1: f64, c0: i32, a0: f64, c1: i32, a1: f64) -> void {
+    let px0: f64 = (x0 + d.ox) * d.s
+    let py0: f64 = (y0 + d.oy) * d.s
+    let px1: f64 = (x1 + d.ox) * d.s
+    let py1: f64 = (y1 + d.oy) * d.s
+    let dx: f64 = px1 - px0
+    let dy: f64 = py1 - py0
+    let l2: f64 = dx * dx + dy * dy
+    d.gm = 1
+    d.grow = -1
+    d.gx0 = px0
+    d.gy0 = py0
+    if l2 < 1.0e-9 {
+        d.gdx = 0.0
+        d.gdy = 0.0
+    } else {
+        d.gdx = dx / l2
+        d.gdy = dy / l2
+    }
+    d.gr0 = ((c0 >> 16) & 255) as f64
+    d.gg0 = ((c0 >> 8) & 255) as f64
+    d.gb0 = (c0 & 255) as f64
+    d.ga0 = hdClampF(a0, 0.0, 1.0)
+    d.gr1 = ((c1 >> 16) & 255) as f64
+    d.gg1 = ((c1 >> 8) & 255) as f64
+    d.gb1 = (c1 & 255) as f64
+    d.ga1 = hdClampF(a1, 0.0, 1.0)
+}
+
+# The framebuffer with one colour, ignoring the paint, the clip and the opacity.
+export function hdClear(d: ptr<HudDisplay>, rgb: i32) -> void {
+    let r: u8 = ((rgb >> 16) & 255) as u8
+    let g: u8 = ((rgb >> 8) & 255) as u8
+    let b: u8 = (rgb & 255) as u8
+    let n: i32 = d.w * d.h
+    for i in 0 to n step 1 {
+        d.px[3 * i] = r
+        d.px[3 * i + 1] = g
+        d.px[3 * i + 2] = b
+    }
+}
+
+# ---- blending ------------------------------------------------------------------------------------
+
+# Blend weights are on a scale of 256: the alpha 0..255 maps to 0..256, so 255 is exactly opaque.
+function hdWeight(a: i32) -> i32 {
+    return a + (a >> 7)
+}
+
+# Blend the paint into pixel (x, y) with coverage cov. The pixel must be inside the framebuffer.
+export function hdBlendPx(d: ptr<HudDisplay>, x: i32, y: i32, cov: f64) -> void {
+    if cov <= 0.002 {
+        return
+    }
+    if d.gm != 0 {
+        hdBlendGrad(d, x, y, cov)
+        return
+    }
+    let mut ai: i32 = 255
+    if cov < 1.0 {
+        ai = (cov * d.sa + 0.5) as i32
+    } else {
+        ai = (d.sa + 0.5) as i32
+    }
+    if ai <= 0 {
+        return
+    }
+    let px: ptr<u8> = d.px
+    let i: i32 = 3 * (y * d.w + x)
+    if ai >= 255 {
+        px[i] = d.sr as u8
+        px[i + 1] = d.sg as u8
+        px[i + 2] = d.sb as u8
+        return
+    }
+    let wa: i32 = hdWeight(ai)
+    let wi: i32 = 256 - wa
+    px[i] = (((px[i] as i32) * wi + d.sr * wa + 128) >> 8) as u8
+    px[i + 1] = (((px[i + 1] as i32) * wi + d.sg * wa + 128) >> 8) as u8
+    px[i + 2] = (((px[i + 2] as i32) * wi + d.sb * wa + 128) >> 8) as u8
+}
+
+# The gradient case of hdBlendPx. A vertical gradient keeps its colour for the row.
+function hdBlendGrad(d: ptr<HudDisplay>, x: i32, y: i32, cov0: f64) -> void {
+    let mut cov: f64 = cov0
+    if cov > 1.0 {
+        cov = 1.0
+    }
+    let mut sr: i32 = 0
+    let mut sg: i32 = 0
+    let mut sb: i32 = 0
+    let mut ga: f64 = 0.0
+    if d.gdx == 0.0 and d.grow == y {
+        sr = d.grr
+        sg = d.grg
+        sb = d.grb
+        ga = d.gra
+    } else {
+        let t: f64 = hdClampF(((x as f64) + 0.5 - d.gx0) * d.gdx + ((y as f64) + 0.5 - d.gy0) * d.gdy, 0.0, 1.0)
+        ga = d.ga0 + (d.ga1 - d.ga0) * t
+        sr = hdRoundI((d.gr0 + (d.gr1 - d.gr0) * t) * d.bright)
+        sg = hdRoundI((d.gg0 + (d.gg1 - d.gg0) * t) * d.bright)
+        sb = hdRoundI((d.gb0 + (d.gb1 - d.gb0) * t) * d.bright)
+        if d.gdx == 0.0 {
+            d.grow = y
+            d.grr = sr
+            d.grg = sg
+            d.grb = sb
+            d.gra = ga
+        }
+    }
+    let ai: i32 = (cov * ga * d.opacity * 255.0 + 0.5) as i32
+    if ai <= 0 {
+        return
+    }
+    let px: ptr<u8> = d.px
+    let i: i32 = 3 * (y * d.w + x)
+    if ai >= 255 {
+        px[i] = sr as u8
+        px[i + 1] = sg as u8
+        px[i + 2] = sb as u8
+        return
+    }
+    let wa: i32 = hdWeight(ai)
+    let wi: i32 = 256 - wa
+    px[i] = (((px[i] as i32) * wi + sr * wa + 128) >> 8) as u8
+    px[i + 1] = (((px[i + 1] as i32) * wi + sg * wa + 128) >> 8) as u8
+    px[i + 2] = (((px[i + 2] as i32) * wi + sb * wa + 128) >> 8) as u8
+}
+
+# Blend a run of pixels with one colour and alpha 0..255 on row y, from xa to xb (exclusive).
+function hdRun(px: ptr<u8>, row: i32, xa: i32, xb: i32, r: i32, g: i32, b: i32, ai: i32) -> void {
+    if ai <= 0 {
+        return
+    }
+    let base: i32 = row + 3 * xa
+    let n: i32 = xb - xa
+    if ai >= 255 {
+        for k in 0 to n step 1 {
+            let i: i32 = base + 3 * k
+            px[i] = r as u8
+            px[i + 1] = g as u8
+            px[i + 2] = b as u8
+        }
+        return
+    }
+    let wa: i32 = hdWeight(ai)
+    let wi: i32 = 256 - wa
+    let pr: i32 = r * wa
+    let pg: i32 = g * wa
+    let pb: i32 = b * wa
+    for k in 0 to n step 1 {
+        let i: i32 = base + 3 * k
+        px[i] = (((px[i] as i32) * wi + pr + 128) >> 8) as u8
+        px[i + 1] = (((px[i + 1] as i32) * wi + pg + 128) >> 8) as u8
+        px[i + 2] = (((px[i + 2] as i32) * wi + pb + 128) >> 8) as u8
+    }
+}
+
+# A run of pixels with the same coverage, x from xa to xb (exclusive) on row y, already clipped.
+export function hdSpan(d: ptr<HudDisplay>, y: i32, xa: i32, xb: i32, cov0: f64) -> void {
+    if xb <= xa {
+        return
+    }
+    let mut cov: f64 = cov0
+    if cov > 1.0 {
+        cov = 1.0
+    }
+    let row: i32 = 3 * (y * d.w)
+    let px: ptr<u8> = d.px
+    if d.gm == 0 {
+        hdRun(px, row, xa, xb, d.sr, d.sg, d.sb, (cov * d.sa + 0.5) as i32)
+        return
+    }
+    if d.gdx == 0.0 {
+        # a vertical gradient is one colour along the row
+        let t: f64 = hdClampF(((y as f64) + 0.5 - d.gy0) * d.gdy, 0.0, 1.0)
+        let ga: f64 = d.ga0 + (d.ga1 - d.ga0) * t
+        let r: i32 = hdRoundI((d.gr0 + (d.gr1 - d.gr0) * t) * d.bright)
+        let g: i32 = hdRoundI((d.gg0 + (d.gg1 - d.gg0) * t) * d.bright)
+        let b: i32 = hdRoundI((d.gb0 + (d.gb1 - d.gb0) * t) * d.bright)
+        hdRun(px, row, xa, xb, r, g, b, (cov * ga * d.opacity * 255.0 + 0.5) as i32)
+        return
+    }
+    for x in xa to xb step 1 {
+        hdBlendPx(d, x, y, cov)
+    }
+}
+
+# ---- rectangles ----------------------------------------------------------------------------------
+
+# Fill the device-pixel rectangle [fx0, fx1) x [fy0, fy1) with exact area coverage on fractional edges.
+export function hdFillRectPx(d: ptr<HudDisplay>, fx0: f64, fy0: f64, fx1: f64, fy1: f64) -> void {
+    let ax: f64 = hdMaxF(fx0, d.cx0 as f64)
+    let ay: f64 = hdMaxF(fy0, d.cy0 as f64)
+    let bx: f64 = hdMinF(fx1, d.cx1 as f64)
+    let by: f64 = hdMinF(fy1, d.cy1 as f64)
+    if bx <= ax or by <= ay {
+        return
+    }
+    let ix0: i32 = hdFloorI(ax)
+    let iy0: i32 = hdFloorI(ay)
+    let ix1: i32 = hdCeilI(bx)
+    let iy1: i32 = hdCeilI(by)
+    for y in iy0 to iy1 step 1 {
+        let cy: f64 = hdMinF((y + 1) as f64, by) - hdMaxF(y as f64, ay)
+        if cy <= 0.0 {
+            continue
+        }
+        let cl: f64 = hdMinF((ix0 + 1) as f64, bx) - hdMaxF(ix0 as f64, ax)
+        if ix1 - ix0 == 1 {
+            hdBlendPx(d, ix0, y, cl * cy)
+            continue
+        }
+        hdBlendPx(d, ix0, y, cl * cy)
+        hdSpan(d, y, ix0 + 1, ix1 - 1, cy)
+        let cr: f64 = hdMinF(ix1 as f64, bx) - hdMaxF((ix1 - 1) as f64, ax)
+        hdBlendPx(d, ix1 - 1, y, cr * cy)
+    }
+}
+
+# Rectangle in points with edges snapped to whole device pixels, so it is crisp at any scale. A
+# rectangle with a positive size covers at least one pixel in each direction.
+export function hdRect(d: ptr<HudDisplay>, x: f64, y: f64, w: f64, h: f64) -> void {
+    let mut x0: i32 = hdRoundI((x + d.ox) * d.s)
+    let mut y0: i32 = hdRoundI((y + d.oy) * d.s)
+    let mut x1: i32 = hdRoundI((x + w + d.ox) * d.s)
+    let mut y1: i32 = hdRoundI((y + h + d.oy) * d.s)
+    if w > 0.0 and x1 <= x0 {
+        x1 = x0 + 1
+    }
+    if h > 0.0 and y1 <= y0 {
+        y1 = y0 + 1
+    }
+    x0 = hdMaxI(x0, d.cx0)
+    y0 = hdMaxI(y0, d.cy0)
+    x1 = hdMinI(x1, d.cx1)
+    y1 = hdMinI(y1, d.cy1)
+    for y in y0 to y1 step 1 {
+        hdSpan(d, y, x0, x1, 1.0)
+    }
+}
+
+# Rectangle in points with exact fractional edge coverage. Use it for bars whose length changes
+# smoothly, so the end moves a fraction of a pixel at a time.
+export function hdRectAA(d: ptr<HudDisplay>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hdFillRectPx(d, (x + d.ox) * d.s, (y + d.oy) * d.s, (x + w + d.ox) * d.s, (y + h + d.oy) * d.s)
+}
+
+# Signed distance to a rounded box with half sizes (hx, hy) and corner radius r, in the box frame.
+function hdBoxSd(px: f64, py: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    let qx: f64 = hdAbsF(px) - (hx - r)
+    let qy: f64 = hdAbsF(py) - (hy - r)
+    let ox: f64 = hdMaxF(qx, 0.0)
+    let oy: f64 = hdMaxF(qy, 0.0)
+    return sqrt(ox * ox + oy * oy) + hdMinF(hdMaxF(qx, qy), 0.0) - r
+}
+
+# Half width of a circle chord at height yy above the centre of the circle, zero beyond the radius.
+function hdChord(rad: f64, yy: f64) -> f64 {
+    if yy <= 0.0 {
+        return rad
+    }
+    if yy >= rad {
+        return 0.0
+    }
+    return sqrt(rad * rad - yy * yy)
+}
+
+# Evaluate the rounded box distance field on the pixels xa to xb (exclusive) of row y.
+function hdRRectPixels(d: ptr<HudDisplay>, y: i32, xa: i32, xb: i32, mcx: f64, mcy: f64, hx: f64, hy: f64, r: f64, hw: f64, stroke: bool) -> void {
+    let xs: i32 = hdMaxI(xa, d.cx0)
+    let xe: i32 = hdMinI(xb, d.cx1)
+    let dy: f64 = (y as f64) + 0.5 - mcy
+    for x in xs to xe step 1 {
+        let dx: f64 = (x as f64) + 0.5 - mcx
+        let mut sd: f64 = hdBoxSd(dx, dy, hx, hy, r)
+        if stroke {
+            sd = hdAbsF(sd) - hw
+        }
+        hdBlendPx(d, x, y, 0.5 - sd)
+    }
+}
+
+# Rounded rectangle in points. stroke <= 0 fills it. A stroke width draws the outline centred on
+# the edge. The rectangle is not snapped, so fractional positions blur by design. Rows are filled
+# with spans and the distance field is evaluated only on the pixels near the outline.
+export function hdRRect(d: ptr<HudDisplay>, x: f64, y: f64, w: f64, h: f64, radius: f64, stroke: f64) -> void {
+    let x0: f64 = (x + d.ox) * d.s
+    let y0: f64 = (y + d.oy) * d.s
+    let x1: f64 = (x + w + d.ox) * d.s
+    let y1: f64 = (y + h + d.oy) * d.s
+    let hx: f64 = 0.5 * (x1 - x0)
+    let hy: f64 = 0.5 * (y1 - y0)
+    let mcx: f64 = 0.5 * (x0 + x1)
+    let mcy: f64 = 0.5 * (y0 + y1)
+    let r: f64 = hdMaxF(hdMinF(radius * d.s, hdMinF(hx, hy)), 0.0)
+    let isStroke: bool = stroke > 0.0
+    if r < 0.01 and not isStroke {
+        hdFillRectPx(d, x0, y0, x1, y1)
+        return
+    }
+    let hw: f64 = 0.5 * stroke * d.s
+    let pad: f64 = 1.0 + hw
+    let by0: i32 = hdMaxI(d.cy0, hdFloorI(y0 - pad))
+    let by1: i32 = hdMinI(d.cy1, hdCeilI(y1 + pad))
+    let bx0: i32 = hdMaxI(d.cx0, hdFloorI(x0 - pad))
+    let bx1: i32 = hdMinI(d.cx1, hdCeilI(x1 + pad))
+    let ccx: f64 = hx - r
+    let ccy: f64 = hy - r
+    let ro: f64 = r + hw
+    let ri: f64 = r - hw
+    for y in by0 to by1 step 1 {
+        let py: f64 = (y as f64) + 0.5
+        let dy: f64 = hdAbsF(py - mcy)
+        let mut edgeBand: f64 = 1.5
+        if isStroke {
+            edgeBand = hw + 1.5
+        }
+        if dy >= hy - edgeBand or hx < 4.0 {
+            # a row on the top or bottom edge: every pixel
+            hdRRectPixels(d, y, bx0, bx1, mcx, mcy, hx, hy, r, hw, isStroke)
+            continue
+        }
+        let yy: f64 = dy - ccy
+        let yLo: f64 = yy - 0.5
+        let yHi: f64 = yy + 0.5
+        if not isStroke {
+            let lOut: f64 = mcx - ccx - hdChord(r, yLo)
+            let lIn: f64 = mcx - ccx - hdChord(r, yHi)
+            let rIn: f64 = 2.0 * mcx - lIn
+            let rOut: f64 = 2.0 * mcx - lOut
+            let fa: i32 = hdFloorI(lOut) - 1
+            let fb: i32 = hdCeilI(lIn) + 1
+            let ga: i32 = hdFloorI(rIn) - 1
+            let gb: i32 = hdCeilI(rOut) + 1
+            if fb >= ga {
+                hdRRectPixels(d, y, fa, gb, mcx, mcy, hx, hy, r, hw, false)
+            } else {
+                hdRRectPixels(d, y, fa, fb, mcx, mcy, hx, hy, r, hw, false)
+                hdSpan(d, y, hdMaxI(fb, d.cx0), hdMinI(ga, d.cx1), 1.0)
+                hdRRectPixels(d, y, ga, gb, mcx, mcy, hx, hy, r, hw, false)
+            }
+        } else {
+            let lOut: f64 = mcx - ccx - hdChord(ro, yLo)
+            let mut lIn: f64 = mcx - ccx - hdChord(ri, yHi)
+            if ri <= 0.0 {
+                lIn = mcx
+            }
+            let fa: i32 = hdFloorI(lOut) - 1
+            let fb: i32 = hdCeilI(lIn) + 1
+            let ga: i32 = hdFloorI(2.0 * mcx - lIn) - 1
+            let gb: i32 = hdCeilI(2.0 * mcx - lOut) + 1
+            if fb >= ga {
+                hdRRectPixels(d, y, fa, gb, mcx, mcy, hx, hy, r, hw, true)
+            } else {
+                hdRRectPixels(d, y, fa, fb, mcx, mcy, hx, hy, r, hw, true)
+                hdRRectPixels(d, y, ga, gb, mcx, mcy, hx, hy, r, hw, true)
+            }
+        }
+    }
+}
+
+# ---- lines ---------------------------------------------------------------------------------------
+
+# A line from (x0, y0) to (x1, y1) with the given width in points. cap is HD_CAP_BUTT or HD_CAP_ROUND.
+# A line narrower than one device pixel is drawn one pixel wide with the paint alpha reduced in
+# proportion, so hairlines stay visible and keep the right weight.
+export function hdLine(d: ptr<HudDisplay>, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, cap: i32) -> void {
+    let ax: f64 = (x0 + d.ox) * d.s
+    let ay: f64 = (y0 + d.oy) * d.s
+    let bx: f64 = (x1 + d.ox) * d.s
+    let by: f64 = (y1 + d.oy) * d.s
+    hdLinePx(d, ax, ay, bx, by, width * d.s, cap)
+}
+
+# The same in device pixels.
+export function hdLinePx(d: ptr<HudDisplay>, ax: f64, ay: f64, bx: f64, by: f64, wpx: f64, cap: i32) -> void {
+    let hw: f64 = 0.5 * wpx
+    let dx: f64 = bx - ax
+    let dy: f64 = by - ay
+    let len: f64 = sqrt(dx * dx + dy * dy)
+    if cap == HD_CAP_BUTT and (hdAbsF(dy) < 1.0e-9 or hdAbsF(dx) < 1.0e-9) {
+        # axis aligned: exact area coverage
+        if hdAbsF(dy) < 1.0e-9 {
+            hdFillRectPx(d, hdMinF(ax, bx), ay - hw, hdMaxF(ax, bx), ay + hw)
+        } else {
+            hdFillRectPx(d, ax - hw, hdMinF(ay, by), ax + hw, hdMaxF(ay, by))
+        }
+        return
+    }
+    if cap == HD_CAP_BUTT and len > 1.0e-9 {
+        # a slanted butt line is a rectangle: exact area coverage
+        let nx: f64 = -dy / len * hw
+        let ny: f64 = dx / len * hw
+        let q: array<f64, 8> = [ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny]
+        let qp: ptr<f64> = q
+        hdPolyGen(d, qp, 4, 1.0, 0.0, 0.0)
+        return
+    }
+    let pad: f64 = hw + 1.0
+    let bx0: i32 = hdMaxI(d.cx0, hdFloorI(hdMinF(ax, bx) - pad))
+    let by0: i32 = hdMaxI(d.cy0, hdFloorI(hdMinF(ay, by) - pad))
+    let bx1: i32 = hdMinI(d.cx1, hdCeilI(hdMaxF(ax, bx) + pad))
+    let by1: i32 = hdMinI(d.cy1, hdCeilI(hdMaxF(ay, by) + pad))
+    if len < 1.0e-9 {
+        for y in by0 to by1 step 1 {
+            for x in bx0 to bx1 step 1 {
+                let ex: f64 = (x as f64) + 0.5 - ax
+                let ey: f64 = (y as f64) + 0.5 - ay
+                hdBlendPx(d, x, y, 0.5 - (sqrt(ex * ex + ey * ey) - hw))
+            }
+        }
+        return
+    }
+    let ux: f64 = dx / len
+    let uy: f64 = dy / len
+    for y in by0 to by1 step 1 {
+        for x in bx0 to bx1 step 1 {
+            let ex: f64 = (x as f64) + 0.5 - ax
+            let ey: f64 = (y as f64) + 0.5 - ay
+            let t: f64 = ex * ux + ey * uy
+            let n: f64 = hdAbsF(ex * uy - ey * ux)
+            let mut sd: f64 = 0.0
+            if cap == HD_CAP_ROUND {
+                let tc: f64 = hdClampF(t, 0.0, len)
+                let qx: f64 = ex - ux * tc
+                let qy: f64 = ey - uy * tc
+                sd = sqrt(qx * qx + qy * qy) - hw
+            } else {
+                let ax2: f64 = hdMaxF(-t, t - len)
+                let ay2: f64 = n - hw
+                let ox: f64 = hdMaxF(ax2, 0.0)
+                let oy: f64 = hdMaxF(ay2, 0.0)
+                sd = sqrt(ox * ox + oy * oy) + hdMinF(hdMaxF(ax2, ay2), 0.0)
+            }
+            if sd < 0.5 {
+                hdBlendPx(d, x, y, 0.5 - sd)
+            }
+        }
+    }
+}
+
+# A connected line through n points (x, y pairs in pts) with round joins.
+export function hdPolyline(d: ptr<HudDisplay>, pts: ptr<f64>, n: i32, width: f64) -> void {
+    for i in 0 to n - 1 step 1 {
+        hdLine(d, pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3], width, HD_CAP_ROUND)
+    }
+}
+
+# ---- circles and arcs ----------------------------------------------------------------------------
+
+# Filled circle.
+export function hdCircle(d: ptr<HudDisplay>, cx: f64, cy: f64, r: f64) -> void {
+    let pcx: f64 = (cx + d.ox) * d.s
+    let pcy: f64 = (cy + d.oy) * d.s
+    let pr: f64 = r * d.s
+    let by0: i32 = hdMaxI(d.cy0, hdFloorI(pcy - pr - 1.0))
+    let by1: i32 = hdMinI(d.cy1, hdCeilI(pcy + pr + 1.0))
+    for y in by0 to by1 step 1 {
+        let dy: f64 = (y as f64) + 0.5 - pcy
+        let outer: f64 = pr + 1.0
+        if dy * dy >= outer * outer {
+            continue
+        }
+        let ho: f64 = sqrt(outer * outer - dy * dy)
+        let xa: i32 = hdMaxI(d.cx0, hdFloorI(pcx - ho))
+        let xb: i32 = hdMinI(d.cx1, hdCeilI(pcx + ho))
+        let inner: f64 = pr - 1.0
+        let mut ia: i32 = xb
+        let mut ib: i32 = xb
+        if inner > 0.0 and dy * dy < inner * inner {
+            let hi: f64 = sqrt(inner * inner - dy * dy)
+            ia = hdMaxI(xa, hdCeilI(pcx - hi))
+            ib = hdMinI(xb, hdFloorI(pcx + hi))
+            if ib > ia {
+                hdSpan(d, y, ia, ib, 1.0)
+            } else {
+                ia = xb
+                ib = xb
+            }
+        }
+        for x in xa to xb step 1 {
+            if x >= ia and x < ib {
+                continue
+            }
+            let dx: f64 = (x as f64) + 0.5 - pcx
+            hdBlendPx(d, x, y, 0.5 - (sqrt(dx * dx + dy * dy) - pr))
+        }
+    }
+}
+
+# An arc stroke of the given width, centred on radius r, from angle a0 to a1 (a1 > a0, radians). A
+# sweep of 2 pi or more is a full ring.
+export function hdArc(d: ptr<HudDisplay>, cx: f64, cy: f64, r: f64, a0: f64, a1: f64, width: f64, cap: i32) -> void {
+    hdArcPx(d, (cx + d.ox) * d.s, (cy + d.oy) * d.s, r * d.s, a0, a1, width * d.s, cap)
+}
+
+# The same in device pixels.
+export function hdArcPx(d: ptr<HudDisplay>, pcx: f64, pcy: f64, pr: f64, a0: f64, a1: f64, wpx: f64, cap: i32) -> void {
+    let hw: f64 = 0.5 * wpx
+    let sweep: f64 = a1 - a0
+    if sweep <= 0.0 {
+        return
+    }
+    let full: bool = sweep >= HD_TWO_PI - 1.0e-9
+    let sx: f64 = cos(a0)
+    let sy: f64 = sin(a0)
+    let ex: f64 = cos(a1)
+    let ey: f64 = sin(a1)
+    # end points of the centre line, used for caps and for rejecting pixels outside the wedge
+    let s0x: f64 = pcx + pr * sx
+    let s0y: f64 = pcy + pr * sy
+    let e0x: f64 = pcx + pr * ex
+    let e0y: f64 = pcy + pr * ey
+    let outerR: f64 = pr + hw + 1.0
+    let by0: i32 = hdMaxI(d.cy0, hdFloorI(pcy - outerR))
+    let by1: i32 = hdMinI(d.cy1, hdCeilI(pcy + outerR))
+    let innerR: f64 = pr - hw - 1.0
+    let rej: f64 = (hw + 1.0) * (hw + 1.0)
+    for y in by0 to by1 step 1 {
+        let dy: f64 = (y as f64) + 0.5 - pcy
+        if dy * dy >= outerR * outerR {
+            continue
+        }
+        let ho: f64 = sqrt(outerR * outerR - dy * dy)
+        let xa: i32 = hdMaxI(d.cx0, hdFloorI(pcx - ho))
+        let xb: i32 = hdMinI(d.cx1, hdCeilI(pcx + ho))
+        let mut hi: f64 = -1.0
+        if innerR > 0.0 and dy * dy < innerR * innerR {
+            hi = sqrt(innerR * innerR - dy * dy)
+        }
+        # a full ring: the part of the row well inside the band is one span
+        if full {
+            let rin: f64 = pr - hw + 0.5
+            let rout: f64 = pr + hw - 0.5
+            if rout > rin and rout * rout > dy * dy {
+                let so: f64 = sqrt(rout * rout - dy * dy)
+                let mut si: f64 = 0.0
+                if rin > 0.0 and rin * rin > dy * dy {
+                    si = sqrt(rin * rin - dy * dy)
+                }
+                # right and left runs between the inner and outer chords
+                let ra: i32 = hdMaxI(xa, hdCeilI(pcx + si - 0.5))
+                let rb: i32 = hdMinI(xb, hdFloorI(pcx + so - 0.5))
+                let la: i32 = hdMaxI(xa, hdCeilI(pcx - so - 0.5))
+                let lb: i32 = hdMinI(xb, hdFloorI(pcx - si - 0.5))
+                if si > 0.0 {
+                    hdSpan(d, y, ra, rb, 1.0)
+                    hdSpan(d, y, la, lb, 1.0)
+                } else {
+                    hdSpan(d, y, la, rb, 1.0)
+                }
+                let mut x2: i32 = xa
+                while x2 < xb {
+                    let inLeft: bool = x2 >= la and x2 < lb
+                    let inRight: bool = x2 >= ra and x2 < rb
+                    let inMid: bool = si <= 0.0 and x2 >= la and x2 < rb
+                    if inLeft or inRight or inMid {
+                        x2 = x2 + 1
+                        continue
+                    }
+                    let dx2: f64 = (x2 as f64) + 0.5 - pcx
+                    if hi > 0.0 and dx2 > -hi + 1.0 and dx2 < hi - 1.0 {
+                        x2 = hdMaxI(x2 + 1, hdCeilI(pcx + hi - 1.5))
+                        continue
+                    }
+                    hdBlendPx(d, x2, y, 0.5 - (hdAbsF(sqrt(dx2 * dx2 + dy * dy) - pr) - hw))
+                    x2 = x2 + 1
+                }
+                continue
+            }
+        }
+        let mut x: i32 = xa
+        while x < xb {
+            let dx: f64 = (x as f64) + 0.5 - pcx
+            if hi > 0.0 and dx > -hi and dx < hi {
+                # skip the hole in one jump
+                x = hdCeilI(pcx + hi - 0.5)
+                if x < xa {
+                    x = xa
+                }
+                continue
+            }
+            let rr: f64 = sqrt(dx * dx + dy * dy)
+            let mut sd: f64 = hdAbsF(rr - pr) - hw
+            if not full {
+                let crs: f64 = sx * dy - sy * dx
+                let cre: f64 = dx * ey - dy * ex
+                let mut inside: bool = false
+                if sweep <= HD_PI {
+                    inside = crs >= 0.0 and cre >= 0.0
+                } else {
+                    inside = not ((ex * dy - ey * dx) > 0.0 and (dx * sy - dy * sx) > 0.0)
+                }
+                if not inside {
+                    let px: f64 = (x as f64) + 0.5
+                    let py: f64 = (y as f64) + 0.5
+                    let d0x: f64 = px - s0x
+                    let d0y: f64 = py - s0y
+                    let d1x: f64 = px - e0x
+                    let d1y: f64 = py - e0y
+                    let q0: f64 = d0x * d0x + d0y * d0y
+                    let q1: f64 = d1x * d1x + d1y * d1y
+                    if q0 > rej and q1 > rej {
+                        x = x + 1
+                        continue
+                    }
+                    if cap == HD_CAP_ROUND {
+                        sd = sqrt(hdMinF(q0, q1)) - hw
+                    } else {
+                        # distance to the radial end segments
+                        let t0: f64 = hdClampF(d0x * sx + d0y * sy, -hw, hw)
+                        let n0x: f64 = d0x - sx * t0
+                        let n0y: f64 = d0y - sy * t0
+                        let t1: f64 = hdClampF(d1x * ex + d1y * ey, -hw, hw)
+                        let n1x: f64 = d1x - ex * t1
+                        let n1y: f64 = d1y - ey * t1
+                        sd = sqrt(hdMinF(n0x * n0x + n0y * n0y, n1x * n1x + n1y * n1y))
+                    }
+                }
+            }
+            if sd < 0.5 {
+                hdBlendPx(d, x, y, 0.5 - sd)
+            }
+            x = x + 1
+        }
+    }
+}
+
+# Ring outline of a full circle.
+export function hdRing(d: ptr<HudDisplay>, cx: f64, cy: f64, r: f64, width: f64) -> void {
+    hdArc(d, cx, cy, r, 0.0, HD_TWO_PI, width, HD_CAP_BUTT)
+}
+
+# ---- polygons ------------------------------------------------------------------------------------
+
+# Accumulate the signed area of one edge into rows of width w (including 2 columns of padding).
+# Coordinates are relative to the buffer, x already inside [0, w - 2].
+export function hdAccLine(a: ptr<f64>, w: i32, h: i32, x0: f64, y0: f64, x1: f64, y1: f64) -> void {
+    if y0 == y1 {
+        return
+    }
+    let mut dir: f64 = 1.0
+    let mut ax: f64 = x0
+    let mut ay: f64 = y0
+    let mut bx: f64 = x1
+    let mut by: f64 = y1
+    if y0 > y1 {
+        dir = -1.0
+        ax = x1
+        ay = y1
+        bx = x0
+        by = y0
+    }
+    if by <= 0.0 or ay >= (h as f64) {
+        return
+    }
+    let dxdy: f64 = (bx - ax) / (by - ay)
+    let wmax: f64 = (w - 2) as f64
+    let mut x: f64 = hdClampF(ax, 0.0, wmax)
+    let mut y: i32 = 0
+    if ay > 0.0 {
+        y = floor(ay) as i32
+    } else {
+        x = hdClampF(x - ay * dxdy, 0.0, wmax)
+    }
+    let ye: i32 = hdMinI(h, hdCeilI(by))
+    while y < ye {
+        let ls: i32 = y * w
+        let yf: f64 = y as f64
+        let dy: f64 = hdMinF(yf + 1.0, by) - hdMaxF(yf, ay)
+        let mut xn: f64 = x + dxdy * dy
+        # rounding in the running x must not leave the row
+        if xn < 0.0 {
+            xn = 0.0
+        }
+        if xn > wmax {
+            xn = wmax
+        }
+        let dd: f64 = dy * dir
+        let mut xa: f64 = x
+        let mut xb: f64 = xn
+        if xn < x {
+            xa = xn
+            xb = x
+        }
+        let xaf: f64 = floor(xa)
+        let xai: i32 = xaf as i32
+        let xbc: f64 = (hdCeilI(xb)) as f64
+        let xbi: i32 = xbc as i32
+        if xbi <= xai + 1 {
+            let xmf: f64 = 0.5 * (x + xn) - xaf
+            a[ls + xai] = a[ls + xai] + dd - dd * xmf
+            a[ls + xai + 1] = a[ls + xai + 1] + dd * xmf
+        } else {
+            let s: f64 = 1.0 / (xb - xa)
+            let x0f: f64 = xa - xaf
+            let a0: f64 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            let x1f: f64 = xb - xbc + 1.0
+            let am: f64 = 0.5 * s * x1f * x1f
+            a[ls + xai] = a[ls + xai] + dd * a0
+            if xbi == xai + 2 {
+                a[ls + xai + 1] = a[ls + xai + 1] + dd * (1.0 - a0 - am)
+            } else {
+                let a1: f64 = s * (1.5 - x0f)
+                a[ls + xai + 1] = a[ls + xai + 1] + dd * (a1 - a0)
+                let mut xi: i32 = xai + 2
+                while xi < xbi - 1 {
+                    a[ls + xi] = a[ls + xi] + dd * s
+                    xi = xi + 1
+                }
+                let a2: f64 = a1 + ((xbi - xai - 3) as f64) * s
+                a[ls + xbi - 1] = a[ls + xbi - 1] + dd * (1.0 - a2 - am)
+            }
+            a[ls + xbi] = a[ls + xbi] + dd * am
+        }
+        x = xn
+        y = y + 1
+    }
+}
+
+# An edge clipped to the columns [0, bw]: the part outside is replaced by a vertical edge on the
+# boundary so the winding to the right of it stays right.
+function hdAccEdge(a: ptr<f64>, w: i32, h: i32, bw: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> void {
+    if x0 < 0.0 and x1 > 0.0 {
+        let ym: f64 = y0 + (0.0 - x0) * (y1 - y0) / (x1 - x0)
+        hdAccEdge(a, w, h, bw, x0, y0, 0.0, ym)
+        hdAccEdge(a, w, h, bw, 0.0, ym, x1, y1)
+        return
+    }
+    if x1 < 0.0 and x0 > 0.0 {
+        let ym: f64 = y0 + (0.0 - x0) * (y1 - y0) / (x1 - x0)
+        hdAccEdge(a, w, h, bw, x0, y0, 0.0, ym)
+        hdAccEdge(a, w, h, bw, 0.0, ym, x1, y1)
+        return
+    }
+    if x0 < bw and x1 > bw {
+        let ym: f64 = y0 + (bw - x0) * (y1 - y0) / (x1 - x0)
+        hdAccEdge(a, w, h, bw, x0, y0, bw, ym)
+        hdAccEdge(a, w, h, bw, bw, ym, x1, y1)
+        return
+    }
+    if x1 < bw and x0 > bw {
+        let ym: f64 = y0 + (bw - x0) * (y1 - y0) / (x1 - x0)
+        hdAccEdge(a, w, h, bw, x0, y0, bw, ym)
+        hdAccEdge(a, w, h, bw, bw, ym, x1, y1)
+        return
+    }
+    let cx0: f64 = hdClampF(x0, 0.0, bw)
+    let cx1: f64 = hdClampF(x1, 0.0, bw)
+    hdAccLine(a, w, h, cx0, y0, cx1, y1)
+}
+
+# Fill a polygon given as n (x, y) pairs in points, any winding, concave allowed. Coverage is the
+# exact area of the polygon inside each pixel (non-zero winding for simple outlines).
+export function hdPoly(d: ptr<HudDisplay>, pts: ptr<f64>, n: i32) -> void {
+    hdPolyGen(d, pts, n, d.s, d.ox, d.oy)
+}
+
+# The polygon with device = (p + o) * s. hdPoly uses the display transform, device pixel callers pass 1 and 0.
+function hdPolyGen(d: ptr<HudDisplay>, pts: ptr<f64>, n: i32, sc: f64, ox: f64, oy: f64) -> void {
+    if n < 3 {
+        return
+    }
+    let mut minx: f64 = 1.0e30
+    let mut miny: f64 = 1.0e30
+    let mut maxx: f64 = -1.0e30
+    let mut maxy: f64 = -1.0e30
+    for i in 0 to n step 1 {
+        let x: f64 = (pts[2 * i] + ox) * sc
+        let y: f64 = (pts[2 * i + 1] + oy) * sc
+        minx = hdMinF(minx, x)
+        miny = hdMinF(miny, y)
+        maxx = hdMaxF(maxx, x)
+        maxy = hdMaxF(maxy, y)
+    }
+    let bx0: i32 = hdMaxI(d.cx0, hdFloorI(minx))
+    let by0: i32 = hdMaxI(d.cy0, hdFloorI(miny))
+    let bx1: i32 = hdMinI(d.cx1, hdCeilI(maxx))
+    let by1: i32 = hdMinI(d.cy1, hdCeilI(maxy))
+    if bx1 <= bx0 or by1 <= by0 {
+        return
+    }
+    let bw: i32 = bx1 - bx0
+    let stride: i32 = bw + 2
+    let mut bandH: i32 = d.accCap / stride
+    if bandH < 1 {
+        return
+    }
+    let mut yb: i32 = by0
+    while yb < by1 {
+        let rows: i32 = hdMinI(bandH, by1 - yb)
+        memset(d.acc as ptr<void>, 0, (stride * rows * 8) as i64)
+        for i in 0 to n step 1 {
+            let j: i32 = (i + 1) % n
+            let x0: f64 = (pts[2 * i] + ox) * sc - (bx0 as f64)
+            let y0: f64 = (pts[2 * i + 1] + oy) * sc - (yb as f64)
+            let x1: f64 = (pts[2 * j] + ox) * sc - (bx0 as f64)
+            let y1: f64 = (pts[2 * j + 1] + oy) * sc - (yb as f64)
+            hdAccEdge(d.acc, stride, rows, bw as f64, x0, y0, x1, y1)
+        }
+        for r in 0 to rows step 1 {
+            let mut s: f64 = 0.0
+            for c in 0 to bw step 1 {
+                s = s + d.acc[r * stride + c]
+                let cv: f64 = hdMinF(hdAbsF(s), 1.0)
+                if cv > 0.002 {
+                    hdBlendPx(d, bx0 + c, yb + r, cv)
+                }
+            }
+        }
+        yb = yb + rows
+    }
+}
+
+# Equilateral-ish helper: a triangle from three points.
+export function hdTriangle(d: ptr<HudDisplay>, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> void {
+    let p: array<f64, 6> = [x0, y0, x1, y1, x2, y2]
+    let pp: ptr<f64> = p
+    hdPoly(d, pp, 3)
+}
+
+# A filled ring sector, from angle a0 to a1, between radii r0 and r1. Drawn as an arc stroke.
+export function hdSector(d: ptr<HudDisplay>, cx: f64, cy: f64, r0: f64, r1: f64, a0: f64, a1: f64) -> void {
+    hdArc(d, cx, cy, 0.5 * (r0 + r1), a0, a1, r1 - r0, HD_CAP_BUTT)
+}

@@ -1,0 +1,21 @@
+# @module hud.image
+# Writes a framebuffer to a binary PPM file. tools/hud_png.py turns PPM files into PNG.
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fwrite(p: ptr<void>, size: i64, n: i64, f: ptr<void>) -> i64
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+}
+
+# Write w * h RGB8 pixels to path. Returns false when the file cannot be opened.
+export function hdWritePpm(path: string, px: ptr<u8>, w: i32, h: i32) -> bool {
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        return false
+    }
+    fprintf(f, "P6\n%d %d\n255\n", w, h)
+    fwrite(px as ptr<void>, 1, (w * h * 3) as i64, f)
+    fclose(f)
+    return true
+}

@@ -1,0 +1,221 @@
+# @module viz.state
+# The flat state that the two drawings read, and the functions that fill it.
+#
+# VizState is a struct of f64 and nothing else, so a host that has its own model can write the fields
+# directly. Units are SI with temperatures as stated in the field name. Flags are 0 or 1. A field the
+# source does not have stays at the value vizStateReset gives it (0, or the neutral value noted in
+# docs/powertrain-viz.md). docs/powertrain-viz.md lists every field with the function that fills it.
+# Names carry a viz prefix.
+
+import vehicle.vmath { Vec3d, vlen }
+import vehicle.hifi { HvParams, HvState, HvDiag, HvInput, HvCorner }
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut }
+import engine.eng_engine { EngSys, EngCycle }
+import engine.eng_util { eng_rads_to_rpm }
+import thermal.engcool { EcState, ec_coolant_temp, ec_oil_temp }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct VizState {
+    # vehicle and drivetrain
+    time_s: f64,
+    speed_ms: f64,
+    is_electric: f64,
+    front_share: f64,
+    gear: f64,
+    gear_pending: f64,
+    gear_count: f64,
+    shift_timer_s: f64,
+    shift_time_s: f64,
+    rpm: f64,
+    rpm_idle: f64,
+    rpm_redline: f64,
+    rpm_limit: f64,
+    clutch_pedal: f64,
+    clutch_locked: f64,
+    clutch_slip_rads: f64,
+    clutch_torque_nm: f64,
+    engine_torque_nm: f64,
+    engine_power_w: f64,
+    gear_loss_w: f64,
+    clutch_loss_w: f64,
+    diff_loss_w: f64,
+    coupling_loss_w: f64,
+    wheel_w_fl: f64,
+    wheel_w_fr: f64,
+    wheel_w_rl: f64,
+    wheel_w_rr: f64,
+    wheel_t_fl: f64,
+    wheel_t_fr: f64,
+    wheel_t_rl: f64,
+    wheel_t_rr: f64,
+    throttle: f64,
+    brake: f64,
+    # combustion engine, last completed cycle
+    crank_deg: f64,
+    spark_adv_deg: f64,
+    lambda: f64,
+    ve: f64,
+    imep_bar: f64,
+    bmep_bar: f64,
+    pmep_bar: f64,
+    fmep_bar: f64,
+    torque_ind_nm: f64,
+    torque_brake_nm: f64,
+    power_kw: f64,
+    p_im_kpa: f64,
+    p_em_kpa: f64,
+    t_exh_k: f64,
+    p_max_bar: f64,
+    knock: f64,
+    fuel_kgs: f64,
+    bsfc_gkwh: f64,
+    fuel_cut: f64,
+    limiter: f64,
+    coolant_c: f64,
+    oil_c: f64,
+    block_c: f64,
+    head_c: f64,
+    cycles: f64,
+    # electric drive
+    soc: f64,
+    battery_power_w: f64,
+    battery_current_a: f64,
+    pack_temp_c: f64,
+    motor_id_a: f64,
+    motor_iq_a: f64,
+    motor_eta: f64,
+    motor_loss_w: f64,
+    inverter_loss_w: f64,
+    motor_temp_c: f64,
+    inverter_temp_c: f64,
+    dc_voltage_v: f64,
+    motor_torque_limit_nm: f64
+}
+
+export function vizStateNew() -> ptr<VizState> {
+    let v: ptr<VizState> = calloc(1, sizeof<VizState>()) as ptr<VizState>
+    vizStateReset(v)
+    return v
+}
+
+export function vizStateReset(v: ptr<VizState>) -> void {
+    v[0] = VizState {
+        time_s: 0.0, speed_ms: 0.0, is_electric: 0.0, front_share: 0.0, gear: 1.0, gear_pending: 1.0, gear_count: 6.0,
+        shift_timer_s: 0.0, shift_time_s: 0.25, rpm: 0.0, rpm_idle: 900.0, rpm_redline: 7200.0, rpm_limit: 6500.0,
+        clutch_pedal: 0.0, clutch_locked: 1.0, clutch_slip_rads: 0.0, clutch_torque_nm: 0.0, engine_torque_nm: 0.0,
+        engine_power_w: 0.0, gear_loss_w: 0.0, clutch_loss_w: 0.0, diff_loss_w: 0.0, coupling_loss_w: 0.0,
+        wheel_w_fl: 0.0, wheel_w_fr: 0.0, wheel_w_rl: 0.0, wheel_w_rr: 0.0,
+        wheel_t_fl: 0.0, wheel_t_fr: 0.0, wheel_t_rl: 0.0, wheel_t_rr: 0.0, throttle: 0.0, brake: 0.0,
+        crank_deg: 0.0, spark_adv_deg: 0.0, lambda: 1.0, ve: 0.0, imep_bar: 0.0, bmep_bar: 0.0, pmep_bar: 0.0, fmep_bar: 0.0,
+        torque_ind_nm: 0.0, torque_brake_nm: 0.0, power_kw: 0.0, p_im_kpa: 101.3, p_em_kpa: 101.3, t_exh_k: 300.0,
+        p_max_bar: 0.0, knock: 0.0, fuel_kgs: 0.0, bsfc_gkwh: 0.0, fuel_cut: 0.0, limiter: 0.0,
+        coolant_c: 20.0, oil_c: 20.0, block_c: 20.0, head_c: 20.0, cycles: 0.0,
+        soc: 1.0, battery_power_w: 0.0, battery_current_a: 0.0, pack_temp_c: 25.0, motor_id_a: 0.0, motor_iq_a: 0.0,
+        motor_eta: 0.0, motor_loss_w: 0.0, inverter_loss_w: 0.0, motor_temp_c: 25.0, inverter_temp_c: 25.0,
+        dc_voltage_v: 355.0, motor_torque_limit_nm: 0.0
+    }
+}
+
+# Fill from the research-grade vehicle (vehicle.hifi): the state s and diagnostics d of the step just
+# taken, the input u of that step and the parameters p. eng is the crank-resolved engine of
+# drive.drv_engine (drvEngine.sys), or null for the electric drive and for a mapped engine. The
+# struct is reset first.
+export function vizFillFromHifi(v: ptr<VizState>, s: HvState, d: HvDiag, u: HvInput, p: HvParams, eng: ptr<EngSys>) -> void {
+    vizFillFromDrivetrain(v, p.drive, s.drive, d.drive, s.c0.spin, s.c1.spin, s.c2.spin, s.c3.spin, vlen(s.velocity), u.throttle, u.brake, u.clutch, eng)
+}
+
+# The same from the drivetrain alone (vehicle.drivetrain): parameters p, state s and output o of a step, the
+# four wheel speeds in rad/s (front left, front right, rear left, rear right), the vehicle speed, the pedals
+# and the clutch pedal (0 engaged to 1 released, negative for the automatic clutch). Used by the headless
+# example, which runs the drivetrain on a bench without a body.
+export function vizFillFromDrivetrain(v: ptr<VizState>, p: DtrParams, s: DtrState, o: DtrOut, w0: f64, w1: f64, w2: f64, w3: f64, speed: f64, throttle: f64, brake: f64, clutch: f64, eng: ptr<EngSys>) -> void {
+    vizStateReset(v)
+    v.time_s = 0.0
+    v.speed_ms = speed
+    v.throttle = throttle
+    v.brake = brake
+    if clutch >= 0.0 {
+        v.clutch_pedal = clutch
+    }
+    v.is_electric = if p.kind == 1 { 1.0 } else { 0.0 }
+    v.front_share = p.frontShare
+    v.gear = o.gear as f64
+    v.gear_pending = s.pendingGear as f64
+    v.gear_count = p.gearCount as f64
+    v.shift_timer_s = s.shiftTimer
+    v.shift_time_s = p.shiftTime
+    v.rpm = o.rpm
+    v.rpm_idle = p.idleRpm
+    v.rpm_redline = p.redlineRpm
+    v.clutch_locked = o.locked as f64
+    v.clutch_slip_rads = o.clutchSlip
+    v.clutch_torque_nm = o.clutchTorque
+    v.engine_torque_nm = o.engineTorque
+    v.engine_power_w = o.enginePower
+    v.gear_loss_w = o.gearLoss
+    v.clutch_loss_w = o.clutchLoss
+    v.diff_loss_w = o.diffLoss
+    v.coupling_loss_w = o.couplingLoss
+    v.wheel_w_fl = w0
+    v.wheel_w_fr = w1
+    v.wheel_w_rl = w2
+    v.wheel_w_rr = w3
+    v.wheel_t_fl = o.t0
+    v.wheel_t_fr = o.t1
+    v.wheel_t_rl = o.t2
+    v.wheel_t_rr = o.t3
+    v.soc = o.soc
+    v.battery_power_w = o.batteryPower
+    v.battery_current_a = o.batteryCurrent
+    v.pack_temp_c = s.batteryTemperature.temperature
+    v.fuel_kgs = o.fuelRate
+    if p.kind == 0 {
+        v.rpm_limit = p.upshiftRpm
+    }
+    if eng != null {
+        vizFillEngine(v, eng)
+    }
+}
+
+# The engine part of the state from the crank-resolved engine: the last completed cycle and the
+# running thermal state. Safe to call on its own.
+export function vizFillEngine(v: ptr<VizState>, eng: ptr<EngSys>) -> void {
+    let c: EngCycle = eng.last
+    v.crank_deg = eng.theta
+    v.spark_adv_deg = eng.adv
+    v.throttle = eng.throttle
+    v.lambda = c.lambda
+    v.ve = c.ve
+    v.imep_bar = c.imep_n / 1.0e5
+    v.bmep_bar = c.bmep / 1.0e5
+    v.pmep_bar = c.pmep / 1.0e5
+    v.fmep_bar = c.fmep / 1.0e5
+    v.torque_ind_nm = c.torque_ind
+    v.torque_brake_nm = c.torque
+    v.power_kw = c.power / 1000.0
+    v.p_im_kpa = eng.pim.p / 1000.0
+    v.p_em_kpa = eng.pex.p / 1000.0
+    v.t_exh_k = c.t_exh
+    v.p_max_bar = c.p_max / 1.0e5
+    v.knock = c.knock
+    v.bsfc_gkwh = c.bsfc
+    v.cycles = c.cycles as f64
+    v.coolant_c = eng.t_cool - 273.15
+    v.oil_c = eng.t_oil - 273.15
+    v.fuel_cut = if eng.fuel_on == 0 { 1.0 } else { 0.0 }
+    v.limiter = if eng.pr.rpm_limit > 0.0 and eng_rads_to_rpm(eng.omega) > eng.pr.rpm_limit { 1.0 } else { 0.0 }
+    v.rpm_limit = eng.pr.rpm_limit
+    v.fuel_kgs = c.m_fuel * eng_rads_to_rpm(eng.omega) / 120.0
+}
+
+# Coolant, oil, block and head temperatures from the thermal module (thermal.engcool), in place of
+# the lumped values of the engine.
+export function vizFillThermal(v: ptr<VizState>, ec: ptr<EcState>, blockC: f64, headC: f64) -> void {
+    v.coolant_c = ec_coolant_temp(ec) - 273.15
+    v.oil_c = ec_oil_temp(ec) - 273.15
+    v.block_c = blockC
+    v.head_c = headC
+}

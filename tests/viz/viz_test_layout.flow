@@ -1,0 +1,164 @@
+# Layout and clipping. For each display size and each HUD layout the gearbox rectangle and the panel
+# rectangle (slide complete, both visible) have to lie inside the display, stay off the rectangles the
+# HUD draws in that layout (docs/hud.md, anchored the way hud.layouts anchors them), and not overlap each
+# other. Then both views are drawn into a framebuffer of a sentinel colour and every pixel outside the two
+# rectangles has to keep the sentinel, with the clip on and with the clip off, so the content itself stays
+# inside its panel. Sizes: 1440 x 900 at scale 1, 2880 x 1800 at scale 2, and 1920 x 1080 at scale 1.
+
+import hud.draw { HudDisplay, hdClear }
+import hud.hud { hud_display_new }
+import vehicle.drivetrain { DtrParams, dtrCombustionSaloon, dtrElectricCar }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, eng_sys_new }
+import viz.state { VizState, vizStateNew }
+import viz.ui { VizUi, VizRect, vizUiNew, vizUiUpdate, vizUiLayout, vizUiDraw, vizUiAttachEngine, vizLayoutFactor, vizGearboxRect, vizPanelRect }
+import viz.shadow { vizShadowAdvance }
+import hud.testkit { hdtCheck, hdtFinish, hdtBuffer, hdtGuardsIntact }
+
+extern {
+    function memset(p: ptr<void>, v: i32, n: i64) -> ptr<void>
+}
+
+function hit(a: VizRect, b: VizRect) -> bool {
+    return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+}
+
+function rect(x0: f64, y0: f64, x1: f64, y1: f64) -> VizRect {
+    return VizRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+# The HUD rectangles of a layout in HUD points for a display of wL x hL points.
+function hudRects(layout: i32, wL: f64, hL: f64, out: ptr<VizRect>) -> i32 {
+    let dx: f64 = 0.5 * (wL - 1440.0)
+    let dr: f64 = wL - 1440.0
+    let dy: f64 = hL - 900.0
+    if layout == 0 {
+        out[0] = rect(230.0 + dx, 520.0 + dy, 1210.0 + dx, 940.0 + dy)
+        return 1
+    }
+    if layout == 1 {
+        out[0] = rect(620.0 + dx, 700.0 + dy, 820.0 + dx, 900.0 + dy)
+        return 1
+    }
+    if layout == 2 {
+        out[0] = rect(20.0, 20.0, 250.0, 140.0)
+        out[1] = rect(560.0 + dx, 20.0, 880.0 + dx, 196.0)
+        out[2] = rect(1189.0 + dr, 20.0, 1420.0 + dr, 250.0)
+        out[3] = rect(20.0, 636.0 + dy, 270.0, 880.0 + dy)
+        out[4] = rect(1176.0 + dr, 630.0 + dy, 1420.0 + dr, 900.0 + dy)
+        out[5] = rect(620.0 + dx, 700.0 + dy, 820.0 + dx, 900.0 + dy)
+        return 6
+    }
+    if layout == 3 {
+        out[0] = rect(20.0, 20.0, 665.0, 585.0)
+        out[1] = rect(620.0 + dx, 700.0 + dy, 820.0 + dx, 900.0 + dy)
+        out[2] = rect(1250.0 + dr, 700.0 + dy, 1420.0 + dr, 900.0 + dy)
+        return 3
+    }
+    return 0
+}
+
+function size(wDev: i32, hDev: i32, scale: f64) -> void {
+    let px: ptr<u8> = hdtBuffer(wDev, hDev)
+    let d: ptr<HudDisplay> = hud_display_new(px, wDev, hDev, scale)
+    let pr: EngParams = eng_params_skyactiv()
+    let live: ptr<EngSys> = eng_sys_new(pr)
+    let u: ptr<VizUi> = vizUiNew(dtrCombustionSaloon(), pr)
+    vizUiAttachEngine(u, live)
+    u.shadowSteps = 0
+    u.gb.visible = 1
+    u.pn.visible = 1
+    vizShadowAdvance(u.shadow, 3000.0, 0.6, 24.0, true, 360 * 12)
+    let s: ptr<VizState> = vizStateNew()
+    s.gear = 3.0
+    s.gear_pending = 3.0
+    s.rpm = 3500.0
+    s.rpm_redline = 7200.0
+    s.rpm_limit = 6500.0
+    s.engine_torque_nm = 150.0
+    s.clutch_torque_nm = 150.0
+    s.torque_ind_nm = 190.0
+    s.torque_brake_nm = 160.0
+    s.throttle = 0.6
+    s.spark_adv_deg = 24.0
+    s.wheel_w_rl = 80.0
+    s.wheel_w_rr = 79.0
+    s.fuel_cut = 1.0
+    s.knock = 1.4
+    let k: f64 = vizLayoutFactor(wDev, hDev, scale)
+    let wL: f64 = ((wDev as f64) / scale) / k
+    let hL: f64 = ((hDev as f64) / scale) / k
+    let hr: ptr<VizRect> = calloc_r(8)
+    for layout in 0 to 5 step 1 {
+        for i in 0 to 30 step 1 {
+            vizUiUpdate(u, s, 0.05)
+        }
+        vizUiLayout(u, d, layout)
+        u.gb.slide = 1.0
+        u.pn.slide = 1.0
+        let g: VizRect = vizGearboxRect(u, k)
+        let p: VizRect = vizPanelRect(u, k)
+        println("size", wDev, "x", hDev, "layout", layout, "gearbox", g.x, g.y, g.w, g.h, "panel", p.x, p.y, p.w, p.h)
+        hdtCheck(g.x >= 0.0 and g.y >= 0.0 and g.x + g.w <= wL + 0.01 and g.y + g.h <= hL + 0.01, "the gearbox is on the display")
+        hdtCheck(p.x >= 0.0 and p.y >= 0.0 and p.x + p.w <= wL + 0.01 and p.y + p.h <= hL + 0.01, "the panel is on the display")
+        hdtCheck(!hit(g, p), "the gearbox and the panel do not overlap")
+        let n: i32 = hudRects(layout, wL, hL, hr)
+        for i in 0 to n step 1 {
+            hdtCheck(!hit(g, hr[i]), "the gearbox stays off the HUD widgets")
+            hdtCheck(!hit(p, hr[i]), "the panel stays off the HUD widgets")
+        }
+        # pixels outside the two rectangles keep the sentinel, with the clip on and then off
+        for pass in 0 to 2 step 1 {
+            u.gb.noClip = pass
+            u.pn.noClip = pass
+            memset(px as ptr<void>, 127, (wDev * hDev * 3) as i64)
+            vizUiDraw(d, s, u)
+            let sc: f64 = k * scale
+            let ax0: i32 = ((g.x * sc) as i32) - 1
+            let ay0: i32 = ((g.y * sc) as i32) - 1
+            let ax1: i32 = (((g.x + g.w) * sc) as i32) + 2
+            let ay1: i32 = (((g.y + g.h) * sc) as i32) + 2
+            let bx0: i32 = ((p.x * sc) as i32) - 1
+            let by0: i32 = ((p.y * sc) as i32) - 1
+            let bx1: i32 = (((p.x + p.w) * sc) as i32) + 2
+            let by1: i32 = (((p.y + p.h) * sc) as i32) + 2
+            let mut outside: i32 = 0
+            let mut inside: i32 = 0
+            for y in 0 to hDev step 1 {
+                for x in 0 to wDev step 1 {
+                    let i: i32 = 3 * (y * wDev + x)
+                    let changed: bool = px[i] != 127 or px[i + 1] != 127 or px[i + 2] != 127
+                    let inG: bool = x >= ax0 and x < ax1 and y >= ay0 and y < ay1
+                    let inP: bool = x >= bx0 and x < bx1 and y >= by0 and y < by1
+                    if changed and !inG and !inP {
+                        outside = outside + 1
+                    }
+                    if changed and (inG or inP) {
+                        inside = inside + 1
+                    }
+                }
+            }
+            println("  clip", 1 - pass, "pixels drawn inside", inside, "outside", outside)
+            hdtCheck(outside == 0, "nothing is drawn outside the two rectangles")
+            hdtCheck(inside > 20000, "the views are drawn")
+        }
+        u.gb.noClip = 0
+        u.pn.noClip = 0
+    }
+    hdtCheck(hdtGuardsIntact(px, wDev, hDev), "the framebuffer guards are intact")
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function calloc_r(n: i32) -> ptr<VizRect> {
+    return calloc(n as i64, sizeof<VizRect>()) as ptr<VizRect>
+}
+
+function main() -> i32 {
+    size(1440, 900, 1.0)
+    size(2880, 1800, 2.0)
+    size(1920, 1080, 1.0)
+    return hdtFinish("viz_test_layout")
+}

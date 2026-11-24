@@ -1,0 +1,532 @@
+# @module carvis.deform_skin
+# Skins a render mesh to the shell nodes of deform.defshell and draws it deformed.
+#
+# Binding, computed once at load. Every vertex that is not a wheel vertex takes its eight nearest shell nodes (at
+# the rest pose) with inverse distance weights in the manner of Shepard (1968), w = 1 / (d^2 + (h / 2)^2), normalised,
+# where h is the shell spacing. The softening length h / 2 keeps a vertex that sits on a node from following that node
+# alone. The skin is translation only: the vertex moves by the weighted mean of the node displacements u = x - x0,
+# so p' = p + sum w u. The node displacements are smoothed three times over the shell neighbours (each time u_i becomes
+# (u_i + mean of the neighbours) / 2) before they are used, which removes the node-scale noise of a crushed region. A node displacement under the dead band (0.5 mm by default) counts as zero, so a car with
+# no damage draws the loaded mesh bit for bit.
+#
+# Update. defSkinUpdate recomputes positions, then area weighted normals, then the vertex colours, and only when
+# the shell has stepped since the last call. A skin for each LOD of the same car is kept by the caller, and only the
+# LOD that is drawn is updated.
+#
+# Damage colours. t = node damage (0 to 1) interpolated by the weights. Paint darkens toward a burnt brown by
+# 0.5 t and loses 25 percent of its light, a fraction of the damaged vertices (a hash of the vertex number, at most
+# 12 percent of them at full damage) show bare metal as scratches, and glass above t = 0.4 turns pale as if
+# cracked. Wheels are not coloured.
+#
+# Names carry a def prefix.
+
+import "stdlib/render3d.flow"
+import deform.defmesh { DefMesh, DEF_MAT_WHEEL, DEF_MAT_GLASS }
+import deform.defshell { DefModel, defStat }
+import softbody.sbworld { sbPosX, sbPosY, sbPosZ, sbBeamCount, sbBeamN1, sbBeamN2 }
+import render.raster { rr_add_soup }
+import world.soup { wuLit }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+}
+
+const K: i32 = 8
+const S_STEPS_SLOT: i32 = 34
+
+export struct DefSkin {
+    ok: bool,
+    nv: i32,
+    nt: i32,
+    mesh: DefMesh,
+    node: ptr<i32>,
+    wgt: ptr<f32>,
+    pos: ptr<f32>,
+    nrm: ptr<f32>,
+    nrm0: ptr<f32>,
+    col: ptr<f32>,
+    vdmg: ptr<f32>,
+    soupPos: ptr<f32>,
+    soupCol: ptr<u32>,
+    rmap: ptr<i32>,
+    adjStart: ptr<i32>,
+    adjList: ptr<i32>,
+    st: ptr<f64>,
+    maxDisp: f64
+}
+
+# st slots: 0 last shell step count, 1 dead band, 2 maximum displacement seen at the last update, 3 updates,
+# 4 cost of the last update in ms, 5 triangles drawn through the last soup call
+const SK_STEPS: i32 = 0
+const SK_DEAD: i32 = 1
+const SK_MAXD: i32 = 2
+const SK_UPD: i32 = 3
+const SK_MS: i32 = 4
+
+extern {
+    function clock_gettime_nsec_np(clk: i32) -> i64
+}
+
+function skNowMs() -> f64 {
+    return (clock_gettime_nsec_np(6) as f64) * 1.0e-6
+}
+
+function skHash(i: i32) -> f64 {
+    let mut x: i64 = (i as i64) * 2654435761
+    x = x ^ (x >> 13)
+    x = x * 1274126177
+    x = x ^ (x >> 16)
+    return ((x & 65535) as f64) / 65536.0
+}
+
+# Normals of the triangle soup: area weighted vertex normals of the positions in p, written to out.
+function skNormals(m: DefMesh, p: ptr<f32>, out: ptr<f32>) -> void {
+    for i in 0 to m.nv * 3 {
+        out[i] = 0.0
+    }
+    for t in 0 to m.nt {
+        let a: i32 = m.idx[t * 3] * 3
+        let b: i32 = m.idx[t * 3 + 1] * 3
+        let c: i32 = m.idx[t * 3 + 2] * 3
+        let ux: f32 = p[b] - p[a]
+        let uy: f32 = p[b + 1] - p[a + 1]
+        let uz: f32 = p[b + 2] - p[a + 2]
+        let vx: f32 = p[c] - p[a]
+        let vy: f32 = p[c + 1] - p[a + 1]
+        let vz: f32 = p[c + 2] - p[a + 2]
+        let nx: f32 = uy * vz - uz * vy
+        let ny: f32 = uz * vx - ux * vz
+        let nz: f32 = ux * vy - uy * vx
+        out[a] = out[a] + nx
+        out[a + 1] = out[a + 1] + ny
+        out[a + 2] = out[a + 2] + nz
+        out[b] = out[b] + nx
+        out[b + 1] = out[b + 1] + ny
+        out[b + 2] = out[b + 2] + nz
+        out[c] = out[c] + nx
+        out[c + 1] = out[c + 1] + ny
+        out[c + 2] = out[c + 2] + nz
+    }
+    for i in 0 to m.nv {
+        let x: f32 = out[i * 3]
+        let y: f32 = out[i * 3 + 1]
+        let z: f32 = out[i * 3 + 2]
+        let l: f32 = sqrt((x * x + y * y + z * z) as f64) as f32
+        if l > 1.0e-20 {
+            out[i * 3] = x / l
+            out[i * 3 + 1] = y / l
+            out[i * 3 + 2] = z / l
+        } else {
+            out[i * 3] = 0.0
+            out[i * 3 + 1] = 1.0
+            out[i * 3 + 2] = 0.0
+        }
+    }
+}
+
+# Binds the mesh to the shell. The shell must be the one built from this mesh or from another LOD of the same car.
+export function defSkinBuild(model: DefModel, mesh: DefMesh) -> DefSkin {
+    let nv: i32 = mesh.nv
+    let ns: i32 = model.nShell
+    let h: f64 = model.h
+    let xs: ptr<f64> = model.x0
+    # node grid
+    let cs: f64 = 1.5 * h
+    let gx: i32 = ((model.xMax - model.xMin) / cs) as i32 + 3
+    let gy: i32 = ((model.yMax - model.yMin) / cs) as i32 + 3
+    let gz: i32 = ((model.zMax - model.zMin) / cs) as i32 + 3
+    let ncell: i32 = gx * gy * gz
+    let start: ptr<i32> = calloc((ncell + 1) as i64, 4) as ptr<i32>
+    let cellOf: ptr<i32> = calloc(ns as i64, 4) as ptr<i32>
+    for i in 0 to ns {
+        let ix: i32 = ((xs[i * 3] - model.xMin) / cs) as i32 + 1
+        let iy: i32 = ((xs[i * 3 + 1] - model.yMin) / cs) as i32 + 1
+        let iz: i32 = ((xs[i * 3 + 2] - model.zMin) / cs) as i32 + 1
+        let c: i32 = (ix * gy + iy) * gz + iz
+        cellOf[i] = c
+        start[c + 1] = start[c + 1] + 1
+    }
+    for c in 0 to ncell {
+        start[c + 1] = start[c + 1] + start[c]
+    }
+    let fill: ptr<i32> = calloc(ncell as i64, 4) as ptr<i32>
+    let items: ptr<i32> = calloc(ns as i64, 4) as ptr<i32>
+    for i in 0 to ns {
+        let c: i32 = cellOf[i]
+        items[start[c] + fill[c]] = i
+        fill[c] = fill[c] + 1
+    }
+    let node: ptr<i32> = calloc((nv * K) as i64, 4) as ptr<i32>
+    let wgt: ptr<f32> = calloc((nv * K) as i64, 4) as ptr<f32>
+    let bd: ptr<f64> = calloc(K as i64, 8) as ptr<f64>
+    let bi: ptr<i32> = calloc(K as i64, 4) as ptr<i32>
+    for v in 0 to nv {
+        if mesh.mat[v] != DEF_MAT_WHEEL {
+            let px: f64 = mesh.pos[v * 3] as f64
+            let py: f64 = mesh.pos[v * 3 + 1] as f64
+            let pz: f64 = mesh.pos[v * 3 + 2] as f64
+            let ix: i32 = ((px - model.xMin) / cs) as i32 + 1
+            let iy: i32 = ((py - model.yMin) / cs) as i32 + 1
+            let iz: i32 = ((pz - model.zMin) / cs) as i32 + 1
+            let mut found: i32 = 0
+            let mut rad: i32 = 1
+            while found < K and rad < 40 {
+                found = 0
+                for k in 0 to K {
+                    bd[k] = 1.0e30
+                    bi[k] = -1
+                }
+                for a in -rad to rad + 1 {
+                    for b in -rad to rad + 1 {
+                        for c in -rad to rad + 1 {
+                            let jx: i32 = ix + a
+                            let jy: i32 = iy + b
+                            let jz: i32 = iz + c
+                            if jx >= 0 and jx < gx and jy >= 0 and jy < gy and jz >= 0 and jz < gz {
+                                let cc: i32 = (jx * gy + jy) * gz + jz
+                                for e in start[cc] to start[cc + 1] {
+                                    let n: i32 = items[e]
+                                    let dx: f64 = xs[n * 3] - px
+                                    let dy: f64 = xs[n * 3 + 1] - py
+                                    let dz: f64 = xs[n * 3 + 2] - pz
+                                    let d: f64 = dx * dx + dy * dy + dz * dz
+                                    if d < bd[K - 1] {
+                                        let mut q: i32 = K - 1
+                                        while q > 0 and bd[q - 1] > d {
+                                            bd[q] = bd[q - 1]
+                                            bi[q] = bi[q - 1]
+                                            q = q - 1
+                                        }
+                                        bd[q] = d
+                                        bi[q] = n
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for k in 0 to K {
+                    if bi[k] >= 0 {
+                        found = found + 1
+                    }
+                }
+                rad = rad + 1
+            }
+            let mut sw: f64 = 0.0
+            for k in 0 to K {
+                if bi[k] >= 0 {
+                    let w: f64 = 1.0 / (bd[k] + 0.25 * h * h)
+                    wgt[v * K + k] = w as f32
+                    sw = sw + w
+                    node[v * K + k] = bi[k]
+                }
+            }
+            for k in 0 to K {
+                wgt[v * K + k] = ((wgt[v * K + k] as f64) / sw) as f32
+            }
+        }
+    }
+    free(start as ptr<void>)
+    free(cellOf as ptr<void>)
+    free(fill as ptr<void>)
+    free(items as ptr<void>)
+    free(bd as ptr<void>)
+    free(bi as ptr<void>)
+    let nrm0: ptr<f32> = calloc((nv * 3) as i64, 4) as ptr<f32>
+    skNormals(mesh, mesh.pos, nrm0)
+    let pos: ptr<f32> = calloc((nv * 3) as i64, 4) as ptr<f32>
+    let col: ptr<f32> = calloc((nv * 3) as i64, 4) as ptr<f32>
+    for i in 0 to nv * 3 {
+        pos[i] = mesh.pos[i]
+        col[i] = mesh.col[i]
+    }
+    let nrm: ptr<f32> = calloc((nv * 3) as i64, 4) as ptr<f32>
+    for i in 0 to nv * 3 {
+        nrm[i] = nrm0[i]
+    }
+    # shell neighbour lists from the shell-to-shell beams
+    let adjStart: ptr<i32> = calloc((ns + 2) as i64, 4) as ptr<i32>
+    let nbm: i32 = sbBeamCount()
+    for b in 0 to nbm {
+        let a: i32 = sbBeamN1()[b]
+        let c: i32 = sbBeamN2()[b]
+        if a < ns and c < ns {
+            adjStart[a + 1] = adjStart[a + 1] + 1
+            adjStart[c + 1] = adjStart[c + 1] + 1
+        }
+    }
+    for i in 0 to ns {
+        adjStart[i + 1] = adjStart[i + 1] + adjStart[i]
+    }
+    let adjList: ptr<i32> = calloc((adjStart[ns] + 1) as i64, 4) as ptr<i32>
+    let adjFill: ptr<i32> = calloc(ns as i64, 4) as ptr<i32>
+    for b in 0 to nbm {
+        let a: i32 = sbBeamN1()[b]
+        let c: i32 = sbBeamN2()[b]
+        if a < ns and c < ns {
+            adjList[adjStart[a] + adjFill[a]] = c
+            adjFill[a] = adjFill[a] + 1
+            adjList[adjStart[c] + adjFill[c]] = a
+            adjFill[c] = adjFill[c] + 1
+        }
+    }
+    free(adjFill as ptr<void>)
+    let st: ptr<f64> = calloc(8, 8) as ptr<f64>
+    st[SK_STEPS] = -1.0
+    st[SK_DEAD] = model.par.deadband
+    return DefSkin {
+        ok: true, nv: nv, nt: mesh.nt, mesh: mesh, node: node, wgt: wgt, pos: pos, nrm: nrm, nrm0: nrm0, col: col,
+        vdmg: calloc(nv as i64, 4) as ptr<f32>,
+        soupPos: calloc((nv * 3) as i64, 4) as ptr<f32>, soupCol: calloc(nv as i64, 4) as ptr<u32>,
+        rmap: calloc(nv as i64, 4) as ptr<i32>, adjStart: adjStart, adjList: adjList, st: st, maxDisp: 0.0
+    }
+}
+
+export function defSkinFree(s: DefSkin) -> void {
+    free(s.node as ptr<void>)
+    free(s.wgt as ptr<void>)
+    free(s.pos as ptr<void>)
+    free(s.nrm as ptr<void>)
+    free(s.nrm0 as ptr<void>)
+    free(s.col as ptr<void>)
+    free(s.vdmg as ptr<void>)
+    free(s.soupPos as ptr<void>)
+    free(s.soupCol as ptr<void>)
+    free(s.rmap as ptr<void>)
+    free(s.st as ptr<void>)
+}
+
+export function defSkinSetDeadband(s: DefSkin, d: f64) -> void {
+    s.st[SK_DEAD] = d
+}
+
+# Milliseconds the last update took.
+export function defSkinLastMs(s: DefSkin) -> f64 {
+    return s.st[SK_MS]
+}
+
+export function defSkinMaxDisp(s: DefSkin) -> f64 {
+    return s.st[SK_MAXD]
+}
+
+# Brings the skin to the current shell. Returns true when anything was recomputed. force recomputes always.
+export function defSkinUpdate(s: DefSkin, model: DefModel, force: bool) -> bool {
+    let steps: f64 = defStat(model, S_STEPS_SLOT)
+    if !force and steps == s.st[SK_STEPS] {
+        return false
+    }
+    let t0: f64 = skNowMs()
+    s.st[SK_STEPS] = steps
+    let nn: i32 = model.nShell
+    let ux: ptr<f64> = calloc((nn * 4) as i64, 8) as ptr<f64>
+    let xs: ptr<f64> = sbPosX()
+    let ys: ptr<f64> = sbPosY()
+    let zs: ptr<f64> = sbPosZ()
+    let db: f64 = s.st[SK_DEAD]
+    let mut maxd: f64 = 0.0
+    let mut any: bool = false
+    for i in 0 to nn {
+        let dx: f64 = xs[i] - model.x0[i * 3]
+        let dy: f64 = ys[i] - model.x0[i * 3 + 1]
+        let dz: f64 = zs[i] - model.x0[i * 3 + 2]
+        let mag: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+        if mag > db {
+            let f: f64 = (mag - db) / mag
+            ux[i * 4] = dx * f
+            ux[i * 4 + 1] = dy * f
+            ux[i * 4 + 2] = dz * f
+            any = true
+            if mag > maxd {
+                maxd = mag
+            }
+        }
+        ux[i * 4 + 3] = model.damage[i]
+    }
+    s.st[SK_MAXD] = maxd
+    if any {
+        # three smoothing passes over the shell neighbours
+        let sm: ptr<f64> = calloc((nn * 3) as i64, 8) as ptr<f64>
+        for pass in 0 to 3 {
+        for i in 0 to nn {
+            let a0: i32 = s.adjStart[i]
+            let a1: i32 = s.adjStart[i + 1]
+            let mut mx: f64 = 0.0
+            let mut my: f64 = 0.0
+            let mut mz: f64 = 0.0
+            for e in a0 to a1 {
+                let j: i32 = s.adjList[e]
+                mx = mx + ux[j * 4]
+                my = my + ux[j * 4 + 1]
+                mz = mz + ux[j * 4 + 2]
+            }
+            let cnt: f64 = (a1 - a0) as f64
+            if cnt > 0.0 {
+                sm[i * 3] = 0.5 * ux[i * 4] + 0.5 * mx / cnt
+                sm[i * 3 + 1] = 0.5 * ux[i * 4 + 1] + 0.5 * my / cnt
+                sm[i * 3 + 2] = 0.5 * ux[i * 4 + 2] + 0.5 * mz / cnt
+            } else {
+                sm[i * 3] = ux[i * 4]
+                sm[i * 3 + 1] = ux[i * 4 + 1]
+                sm[i * 3 + 2] = ux[i * 4 + 2]
+            }
+        }
+        for i in 0 to nn {
+            ux[i * 4] = sm[i * 3]
+            ux[i * 4 + 1] = sm[i * 3 + 1]
+            ux[i * 4 + 2] = sm[i * 3 + 2]
+        }
+        }
+        free(sm as ptr<void>)
+    }
+    let m: DefMesh = s.mesh
+    for v in 0 to s.nv {
+        let mut px: f64 = 0.0
+        let mut py: f64 = 0.0
+        let mut pz: f64 = 0.0
+        let mut dm: f64 = 0.0
+        if m.mat[v] != DEF_MAT_WHEEL {
+            for k in 0 to K {
+                let w: f64 = s.wgt[v * K + k] as f64
+                let n: i32 = s.node[v * K + k]
+                px = px + w * ux[n * 4]
+                py = py + w * ux[n * 4 + 1]
+                pz = pz + w * ux[n * 4 + 2]
+                dm = dm + w * ux[n * 4 + 3]
+            }
+        }
+        if any {
+            s.pos[v * 3] = (m.pos[v * 3] as f64 + px) as f32
+            s.pos[v * 3 + 1] = (m.pos[v * 3 + 1] as f64 + py) as f32
+            s.pos[v * 3 + 2] = (m.pos[v * 3 + 2] as f64 + pz) as f32
+        } else {
+            s.pos[v * 3] = m.pos[v * 3]
+            s.pos[v * 3 + 1] = m.pos[v * 3 + 1]
+            s.pos[v * 3 + 2] = m.pos[v * 3 + 2]
+        }
+        s.vdmg[v] = dm as f32
+    }
+    free(ux as ptr<void>)
+    if any {
+        skNormals(m, s.pos, s.nrm)
+    } else {
+        for i in 0 to s.nv * 3 {
+            s.nrm[i] = s.nrm0[i]
+        }
+    }
+    # colours
+    for v in 0 to s.nv {
+        let d: f64 = s.vdmg[v] as f64
+        let r0: f64 = m.col[v * 3] as f64
+        let g0: f64 = m.col[v * 3 + 1] as f64
+        let b0: f64 = m.col[v * 3 + 2] as f64
+        if d < 0.02 or m.mat[v] == DEF_MAT_WHEEL {
+            s.col[v * 3] = r0 as f32
+            s.col[v * 3 + 1] = g0 as f32
+            s.col[v * 3 + 2] = b0 as f32
+        } else {
+            let t: f64 = d
+            let mut r: f64 = (r0 + (0.16 - r0) * 0.5 * t) * (1.0 - 0.25 * t)
+            let mut g: f64 = (g0 + (0.09 - g0) * 0.5 * t) * (1.0 - 0.25 * t)
+            let mut b: f64 = (b0 + (0.07 - b0) * 0.5 * t) * (1.0 - 0.25 * t)
+            if m.mat[v] == DEF_MAT_GLASS {
+                if t > 0.4 {
+                    let q: f64 = 0.7 * dMinF(1.0, (t - 0.4) / 0.4)
+                    r = r + (0.78 - r) * q
+                    g = g + (0.82 - g) * q
+                    b = b + (0.86 - b) * q
+                }
+            } elif skHash(v) < 0.12 * t {
+                r = r + (0.62 - r) * 0.6
+                g = g + (0.61 - g) * 0.6
+                b = b + (0.58 - b) * 0.6
+            }
+            s.col[v * 3] = r as f32
+            s.col[v * 3 + 1] = g as f32
+            s.col[v * 3 + 2] = b as f32
+        }
+    }
+    s.st[SK_UPD] = s.st[SK_UPD] + 1.0
+    s.st[SK_MS] = skNowMs() - t0
+    return true
+}
+
+function dMinF(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+# ---- drawing ---------------------------------------------------------------------------
+
+# Writes the deformed car into the soup of the world rasteriser. World = t + r (scale * v + offset), with the
+# rotation r as a row major 3 x 3 (body to world), the same transform as drive.drv_carsoup, and x and z are
+# made relative to the camera (camx, camz). Colours are lit by the soup lighting of world.soup. Returns the
+# triangle count. The soup keeps the skin buffers until the frame is rendered.
+export function defSkinSoup(s: DefSkin, r: ptr<f64>, tx: f64, ty: f64, tz: f64, sx: f64, sy: f64, sz: f64, ox: f64, oy: f64, camx: f64, camz: f64) -> i32 {
+    for v in 0 to s.nv {
+        let lx: f64 = (s.pos[v * 3] as f64) * sx + ox
+        let ly: f64 = (s.pos[v * 3 + 1] as f64) * sy + oy
+        let lz: f64 = (s.pos[v * 3 + 2] as f64) * sz
+        s.soupPos[v * 3] = (tx + r[0] * lx + r[1] * ly + r[2] * lz - camx) as f32
+        s.soupPos[v * 3 + 1] = (ty + r[3] * lx + r[4] * ly + r[5] * lz) as f32
+        s.soupPos[v * 3 + 2] = (tz + r[6] * lx + r[7] * ly + r[8] * lz - camz) as f32
+        let nx: f64 = s.nrm[v * 3] as f64
+        let ny: f64 = s.nrm[v * 3 + 1] as f64
+        let nz: f64 = s.nrm[v * 3 + 2] as f64
+        s.soupCol[v] = wuLit(s.col[v * 3] as f64, s.col[v * 3 + 1] as f64, s.col[v * 3 + 2] as f64,
+                             r[0] * nx + r[1] * ny + r[2] * nz, r[3] * nx + r[4] * ny + r[5] * nz, r[6] * nx + r[7] * ny + r[8] * nz)
+    }
+    rr_add_soup(s.soupPos, s.soupCol, s.mesh.idx, s.nv, s.nt, true, 0)
+    return s.nt
+}
+
+# Draws the deformed car through render3d. render3d holds 16384 vertices and 24576 triangles per mesh, so the
+# triangles are drawn in chunks that each fit, with the vertices renumbered per chunk. Returns the triangle count.
+export function defSkinDrawR3d(s: DefSkin, model: &[f32], viewproj: &[f32], toLight: V3, mode: i32) -> i32 {
+    let m: DefMesh = s.mesh
+    let mut t: i32 = 0
+    let mut drawn: i32 = 0
+    let mut stamp: i32 = 0
+    for i in 0 to s.nv {
+        s.rmap[i] = -1
+    }
+    r3d_mesh_reset()
+    let mut nloc: i32 = 0
+    let mut ntl: i32 = 0
+    let mut touched: ptr<i32> = calloc(s.nv as i64, 4) as ptr<i32>
+    let mut nt2: i32 = 0
+    while t < m.nt {
+        if nloc + 3 > 16000 or ntl + 1 > 24000 {
+            r3d_draw_mesh(model, viewproj, toLight, mode)
+            for q in 0 to nt2 {
+                s.rmap[touched[q]] = -1
+            }
+            nt2 = 0
+            nloc = 0
+            ntl = 0
+            r3d_mesh_reset()
+        }
+        let mut ids: array<i32, 3> = [0, 0, 0]
+        for k in 0 to 3 {
+            let v: i32 = m.idx[t * 3 + k]
+            if s.rmap[v] < 0 {
+                s.rmap[v] = r3d_mesh_vertex(v3(s.pos[v * 3], s.pos[v * 3 + 1], s.pos[v * 3 + 2]), v3(s.nrm[v * 3], s.nrm[v * 3 + 1], s.nrm[v * 3 + 2]),
+                                            v3(s.col[v * 3], s.col[v * 3 + 1], s.col[v * 3 + 2]))
+                touched[nt2] = v
+                nt2 = nt2 + 1
+                nloc = nloc + 1
+            }
+            ids[k] = s.rmap[v]
+        }
+        if r3d_mesh_tri(ids[0], ids[1], ids[2]) {
+            drawn = drawn + 1
+        }
+        ntl = ntl + 1
+        t = t + 1
+    }
+    r3d_draw_mesh(model, viewproj, toLight, mode)
+    free(touched as ptr<void>)
+    return drawn
+}

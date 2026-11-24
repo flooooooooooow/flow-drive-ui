@@ -1,0 +1,79 @@
+# Per frame cost of hud_draw for every layout at 1440 x 900 (scale 1) and 2880 x 1800 (scale 2),
+# both a design size of 1440 x 900 points. Prints the mean, the median and the worst frame in
+# milliseconds. The frames are timed one by one after a warm-up, with the telemetry changing every
+# frame so the numbers, needles and graphs move.
+#   flow run tests/hud/hud_bench.flow
+
+import hud.draw { HudDisplay }
+import hud.hud { hud_display_new, hud_draw }
+import hud.state { HudState, hudStateOf, hudSetTrack }
+import hud.telemetry { HudTelemetry, hudTelemetryNew }
+import hud.config { HudConfig, hudConfigNew, HUD_LAYOUT_COUNT, HUD_W_ALL }
+import hud.demo { hudDemoFill, hudDemoTrack, HUD_DEMO_CORNER }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function clock_gettime_nsec_np(clk: i32) -> i64
+}
+
+function sortF(a: ptr<f64>, n: i32) -> void {
+    for i in 1 to n step 1 {
+        let v: f64 = a[i]
+        let mut j: i32 = i - 1
+        while j >= 0 and a[j] > v {
+            a[j + 1] = a[j]
+            j = j - 1
+        }
+        a[j + 1] = v
+    }
+}
+
+function runCase(layout: i32, w: i32, h: i32, scale: f64, frames: i32, allWidgets: bool) -> void {
+    let p: ptr<u8> = calloc((w * h * 3) as i64, 1) as ptr<u8>
+    let d: ptr<HudDisplay> = hud_display_new(p, w, h, scale)
+    let s: ptr<HudState> = hudStateOf(d)
+    let t: ptr<HudTelemetry> = hudTelemetryNew()
+    let c: ptr<HudConfig> = hudConfigNew()
+    let xs: ptr<f64> = calloc(400, 8) as ptr<f64>
+    let zs: ptr<f64> = calloc(400, 8) as ptr<f64>
+    hudDemoTrack(xs, zs, 400)
+    hudSetTrack(s, xs, zs, 400, 1)
+    c.layout = layout
+    if allWidgets {
+        c.widgets = HUD_W_ALL
+    }
+    let times: ptr<f64> = calloc(frames as i64, 8) as ptr<f64>
+    let warm: i32 = 60
+    for i in 0 to frames + warm step 1 {
+        let ph: f64 = (i as f64) / 60.0
+        hudDemoFill(t, HUD_DEMO_CORNER, ph)
+        t.rpm = 4000.0 + 2800.0 * sin(ph * 2.0)
+        t.speed_ms = 30.0 + 12.0 * sin(ph * 0.7)
+        t.accel_lat_ms2 = 11.0 * sin(ph * 1.3)
+        t.steer_wheel_rad = 0.5 * sin(ph * 1.3)
+        t.lap_time_s = 20.0 + ph
+        let t0: i64 = clock_gettime_nsec_np(8)
+        hud_draw(d, t, c)
+        let ms: f64 = ((clock_gettime_nsec_np(8) - t0) as f64) / 1000000.0
+        if i >= warm {
+            times[i - warm] = ms
+        }
+    }
+    let mut sum: f64 = 0.0
+    for i in 0 to frames step 1 {
+        sum = sum + times[i]
+    }
+    sortF(times, frames)
+    println("layout", layout, "size", w, "x", h, "scale", scale, "mean_ms", sum / (frames as f64), "median_ms", times[frames / 2], "p95_ms", times[(frames * 95) / 100], "worst_ms", times[frames - 1])
+}
+
+function main() -> i32 {
+    for l in 0 to HUD_LAYOUT_COUNT step 1 {
+        runCase(l, 1440, 900, 1.0, 300, false)
+        runCase(l, 2880, 1800, 2.0, 300, false)
+    }
+    println("all widgets on")
+    runCase(0, 1440, 900, 1.0, 300, true)
+    runCase(2, 1440, 900, 1.0, 300, true)
+    return 0
+}

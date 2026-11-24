@@ -1,0 +1,252 @@
+# @module viz.friction_view
+# Headless viewer for the friction demo: the planar car of fric_rig on a checkered ground, drawn with
+# render.raster, with the skid marks of libraries/game-engine/src/skid on top. Used by the three examples
+# examples/friction/skid_view_*.flow with `flow record`. It does not touch libraries/game-engine/src/render or libraries/game-engine/src/world: it calls the
+# rasteriser through rr_add_soup and the skid adapters. The ground is a flat checkerboard so that the marks and the
+# frame to frame motion can be judged. The hill following of the marks is tested separately on the world terrain.
+
+import "stdlib/gfx.flow"
+import render.raster { rr_init, rr_set_size, rr_set_camera, rr_set_light, rr_set_sky, rr_set_fog, rr_set_post, rr_begin, rr_render, rr_resolve, rr_add_soup, rr_out_ptr }
+import friction.fric_rig { RigParams, RigState, RigInput, RigOut, RigWheel, rig_params, rig_params_soil, rig_init, rig_step, rig_wheel, rig_speed }
+import friction.fric_cases { case_input, case_speed, case_duration, CASE_BRAKE, CASE_HANDBRAKE, CASE_DONUT }
+import friction.fric_surface { FricSurface, fric_surface, FRIC_ASPHALT, FRIC_GRAVEL }
+import skid.skid_rec { SkidBuf, SkidSample, skid_new, skid_sample }
+import skid.skid_draw { SkidDraw, SkidView, skid_draw_new, skid_view, skid_collect }
+import skid.skid_rr { skid_submit_rr }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+const FV_GV: i32 = 30000
+const FV_GT: i32 = 20000
+let mut fv_gpos: ptr<f32> = null
+let mut fv_gcol: ptr<u32> = null
+let mut fv_gidx: ptr<i32> = null
+let mut fv_cpos: ptr<f32> = null
+let mut fv_ccol: ptr<u32> = null
+let mut fv_cidx: ptr<i32> = null
+let mut fv_nv: i32 = 0
+let mut fv_nt: i32 = 0
+let mut fv_cnv: i32 = 0
+let mut fv_cnt: i32 = 0
+
+export function fv_setup(w: i32, h: i32) -> bool {
+    if !rr_init(w, h, 0) {
+        return false
+    }
+    fv_gpos = calloc((FV_GV * 3) as i64, 4) as ptr<f32>
+    fv_gcol = calloc(FV_GV as i64, 4) as ptr<u32>
+    fv_gidx = calloc((FV_GT * 3) as i64, 4) as ptr<i32>
+    fv_cpos = calloc(2000, 4) as ptr<f32>
+    fv_ccol = calloc(700, 4) as ptr<u32>
+    fv_cidx = calloc(1500, 4) as ptr<i32>
+    return true
+}
+
+function fvPack(r: f64, g: f64, b: f64) -> u32 {
+    let ri: u32 = (r * 255.0 + 0.5) as u32
+    let gi: u32 = (g * 255.0 + 0.5) as u32
+    let bi: u32 = (b * 255.0 + 0.5) as u32
+    return ri | (gi << 8) | (bi << 16) | 4278190080
+}
+
+function fvQuad(pos: ptr<f32>, col: ptr<u32>, idx: ptr<i32>, nv: i32, nt: i32, camx: f64, camz: f64,
+                ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, c: u32) -> void {
+    pos[nv * 3] = (ax - camx) as f32
+    pos[nv * 3 + 1] = ay as f32
+    pos[nv * 3 + 2] = (az - camz) as f32
+    pos[nv * 3 + 3] = (bx - camx) as f32
+    pos[nv * 3 + 4] = by as f32
+    pos[nv * 3 + 5] = (bz - camz) as f32
+    pos[nv * 3 + 6] = (cx - camx) as f32
+    pos[nv * 3 + 7] = cy as f32
+    pos[nv * 3 + 8] = (cz - camz) as f32
+    pos[nv * 3 + 9] = (dx - camx) as f32
+    pos[nv * 3 + 10] = dy as f32
+    pos[nv * 3 + 11] = (dz - camz) as f32
+    for k in 0 to 4 {
+        col[nv + k] = c
+    }
+    idx[nt * 3] = nv
+    idx[nt * 3 + 1] = nv + 1
+    idx[nt * 3 + 2] = nv + 2
+    idx[nt * 3 + 3] = nv
+    idx[nt * 3 + 4] = nv + 2
+    idx[nt * 3 + 5] = nv + 3
+}
+
+# Checkerboard of 4 m cells within 130 m of the camera. light and dark are the two colours.
+function fvGround(camx: f64, camz: f64, lr: f64, lg: f64, lb: f64, dr: f64, dg: f64, db: f64) -> void {
+    let cell: f64 = 4.0
+    let i0: i32 = floor((camx - 130.0) / cell) as i32
+    let i1: i32 = floor((camx + 130.0) / cell) as i32
+    let j0: i32 = floor((camz - 130.0) / cell) as i32
+    let j1: i32 = floor((camz + 130.0) / cell) as i32
+    let cl: u32 = fvPack(lr, lg, lb)
+    let cd: u32 = fvPack(dr, dg, db)
+    let mut nv: i32 = 0
+    let mut nt: i32 = 0
+    for i in i0 to i1 + 1 {
+        for j in j0 to j1 + 1 {
+            if nt + 2 > FV_GT or nv + 4 > FV_GV {
+                continue
+            }
+            let x0: f64 = (i as f64) * cell
+            let z0: f64 = (j as f64) * cell
+            let c: u32 = if (i + j) % 2 == 0 { cl } else { cd }
+            fvQuad(fv_gpos, fv_gcol, fv_gidx, nv, nt, camx, camz, x0, 0.0, z0, x0, 0.0, z0 + cell, x0 + cell, 0.0, z0 + cell, x0 + cell, 0.0, z0, c)
+            nv = nv + 4
+            nt = nt + 2
+        }
+    }
+    fv_nv = nv
+    fv_nt = nt
+}
+
+# Adds a box at car-local (lx, lz) with half sizes, bottom height y0, top y1, yawed by extra about its own centre.
+function fvBox(camx: f64, camz: f64, px: f64, pz: f64, psi: f64, lx: f64, lz: f64, hx: f64, hz: f64, y0: f64, y1: f64, extra: f64, r: f64, g: f64, b: f64) -> void {
+    let cp: f64 = cos(psi)
+    let sp: f64 = sin(psi)
+    let cx: f64 = px + lx * cp - lz * sp
+    let cz: f64 = pz + lx * sp + lz * cp
+    let a: f64 = psi + extra
+    let ca: f64 = cos(a)
+    let sa: f64 = sin(a)
+    let mut ex: array<f64, 4> = [hx, hx, -hx, -hx]
+    let mut ez: array<f64, 4> = [-hz, hz, hz, -hz]
+    let mut qx: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    let mut qz: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    for k in 0 to 4 {
+        qx[k] = cx + ex[k] * ca - ez[k] * sa
+        qz[k] = cz + ex[k] * sa + ez[k] * ca
+    }
+    let top: u32 = fvPack(r, g, b)
+    let side: u32 = fvPack(r * 0.7, g * 0.7, b * 0.7)
+    fvQuad(fv_cpos, fv_ccol, fv_cidx, fv_cnv, fv_cnt, camx, camz, qx[0], y1, qz[0], qx[1], y1, qz[1], qx[2], y1, qz[2], qx[3], y1, qz[3], top)
+    fv_cnv = fv_cnv + 4
+    fv_cnt = fv_cnt + 2
+    for k in 0 to 4 {
+        let k2: i32 = (k + 1) % 4
+        fvQuad(fv_cpos, fv_ccol, fv_cidx, fv_cnv, fv_cnt, camx, camz, qx[k], y0, qz[k], qx[k2], y0, qz[k2], qx[k2], y1, qz[k2], qx[k], y1, qz[k], side)
+        fv_cnv = fv_cnv + 4
+        fv_cnt = fv_cnt + 2
+    }
+}
+
+function fvCar(s: RigState, steer: f64, camx: f64, camz: f64) -> void {
+    fv_cnv = 0
+    fv_cnt = 0
+    fvBox(camx, camz, s.x, s.z, s.psi, 0.0, 0.0, 2.3, 0.88, 0.25, 0.8, 0.0, 0.75, 0.08, 0.06)
+    fvBox(camx, camz, s.x, s.z, s.psi, -0.3, 0.0, 1.0, 0.75, 0.8, 1.2, 0.0, 0.10, 0.12, 0.16)
+    fvBox(camx, camz, s.x, s.z, s.psi, 1.45, -0.85, 0.34, 0.11, 0.0, 0.68, steer, 0.04, 0.04, 0.04)
+    fvBox(camx, camz, s.x, s.z, s.psi, 1.45, 0.85, 0.34, 0.11, 0.0, 0.68, steer, 0.04, 0.04, 0.04)
+    fvBox(camx, camz, s.x, s.z, s.psi, -1.45, -0.85, 0.34, 0.11, 0.0, 0.68, 0.0, 0.04, 0.04, 0.04)
+    fvBox(camx, camz, s.x, s.z, s.psi, -1.45, 0.85, 0.34, 0.11, 0.0, 0.68, 0.0, 0.04, 0.04, 0.04)
+}
+
+# camera: 0 follows the car from the side at 11 m, 1 aerial over the handbrake turn, 2 aerial over the donut
+function fvCamera(mode: i32, s: RigState, cam: ptr<f64>) -> void {
+    if mode == 0 {
+        let ax: f64 = s.x + 4.0
+        let az: f64 = s.z - 11.0
+        let tx: f64 = s.x - 10.0
+        let tz: f64 = s.z
+        cam[0] = ax
+        cam[1] = 4.5
+        cam[2] = az
+        cam[3] = tx - ax
+        cam[4] = -4.5
+        cam[5] = tz - az
+    }
+    if mode == 1 {
+        cam[0] = 42.0
+        cam[1] = 42.0
+        cam[2] = 4.0
+        cam[3] = 0.0
+        cam[4] = -1.0
+        cam[5] = 0.2
+    }
+    if mode == 2 {
+        cam[0] = 9.0
+        cam[1] = 36.0
+        cam[2] = -10.0
+        cam[3] = 0.0
+        cam[4] = -1.0
+        cam[5] = 0.3
+    }
+}
+
+# Runs a case and draws one frame per 17 physics steps of 2 ms. mode is the camera.
+export function fv_run(g: Gfx, c: i32, surface: i32, wet: f64, camMode: i32, frames: i32, soil: bool) -> i32 {
+    let mut p: RigParams = rig_params(1)
+    if soil {
+        p = rig_params_soil(1)
+    }
+    let sf: FricSurface = fric_surface(surface)
+    let mut s: RigState = rig_init(p, 0.0, 0.0, 0.0, case_speed(c), 20.0)
+    let b: ptr<SkidBuf> = skid_new(40000)
+    let d: ptr<SkidDraw> = skid_draw_new(2500, 40000)
+    let mut cam: array<f64, 6> = []
+    let cp: ptr<f64> = cam
+    let mut lr: f64 = 0.36
+    let mut lg: f64 = 0.36
+    let mut lb: f64 = 0.38
+    let mut dr: f64 = 0.30
+    let mut dg: f64 = 0.30
+    let mut db: f64 = 0.32
+    if surface == FRIC_GRAVEL {
+        lr = 0.62
+        lg = 0.55
+        lb = 0.42
+        dr = 0.56
+        dg = 0.49
+        db = 0.37
+    }
+    let mut steer: f64 = 0.0
+    let dt: f64 = 0.002
+    for f in 0 to frames {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        let m: GfxMetrics = gfx_metrics(g)
+        let ow: i32 = m.width
+        let oh: i32 = m.height
+        for k in 0 to 17 {
+            let u: RigInput = case_input(c, s.time, surface, wet)
+            steer = u.steer
+            let o: RigOut = rig_step(p, s, u, dt)
+            for w in 0 to 4 {
+                let rw: RigWheel = rig_wheel(o, w)
+                let sm: SkidSample = SkidSample {
+                    wheel: w, contact: if rw.fz > 20.0 { 1 } else { 0 }, x: rw.px, y: 0.0, z: rw.pz, slopeX: 0.0, slopeZ: 0.0,
+                    halfWidth: 0.092, slipPower: rw.slipPower, slipSpeed: rw.slipSpeed, speed: rig_speed(s), temperature: rw.temperature,
+                    markKind: sf.markKind, surface: surface, sinkage: 0.0, time: s.time
+                }
+                let r: i32 = skid_sample(b, sm, sf.markStrength)
+            }
+            s = o.state
+        }
+        fvCamera(camMode, s, cp)
+        rr_set_size(ow, oh)
+        rr_set_post(1, 0.0)
+        rr_set_light(0.35, 1.0, 0.25, 0.85, 0.85, 0.8, 0.45, 0.47, 0.52)
+        rr_set_sky(0.25, 0.45, 0.85, 0.72, 0.82, 0.95, 0.4)
+        rr_set_fog(0.0006, 2000.0)
+        let fov: f64 = 1.0
+        rr_set_camera(cp[1], cp[3], cp[4], cp[5], fov, 0.2, 400.0)
+        rr_begin()
+        fvGround(cp[0], cp[2], lr, lg, lb, dr, dg, db)
+        rr_add_soup(fv_gpos, fv_gcol, fv_gidx, fv_nv, fv_nt, true, 0)
+        fvCar(s, steer, cp[0], cp[2])
+        rr_add_soup(fv_cpos, fv_ccol, fv_cidx, fv_cnv, fv_cnt, true, 0)
+        let v: SkidView = skid_view(cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], fov, (ow as f64) / (oh as f64), 300.0, s.time)
+        let n: i32 = skid_collect(b, d, v)
+        let items: i32 = skid_submit_rr(d)
+        let tris: i32 = rr_render()
+        rr_resolve(ow, oh)
+        gfx_blit_rgb(g, 0, 0, ow, oh, rr_out_ptr())
+        gfx_present(g)
+    }
+    return 0
+}

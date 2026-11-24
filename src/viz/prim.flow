@@ -1,0 +1,218 @@
+# @module viz.prim
+# Drawing helpers shared by the gearbox view and the engine panel. They sit on the primitives of
+# hud.draw and hud.text (anti-aliased lines, circles, arcs, polygons, outline text). Coordinates are
+# points in the current origin and layout scale of the display, as in the HUD. Names carry a vz prefix.
+
+import hud.draw { HudDisplay, hdColor, hdRRect, hdRect, hdLine, hdCircle, hdArc, hdPoly, hdSpan, hdBlendPx, hdMinF, hdMaxF, hdClampF, hdMinI, hdMaxI, hdOrigin, hdClip, hdClipReset, hdLayoutScale, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdText, hdNum, hdJoin, HD_FACE_REGULAR, HD_FACE_BOLD, HD_LEFT, HD_CENTER, HD_RIGHT, HD_BASE, HD_MID }
+
+export const VZ_PI: f64 = 3.141592653589793
+export const VZ_TAU: f64 = 6.283185307179586
+
+# palette, in step with the HUD (docs/hud.md)
+export const VZ_PANEL: i32 = 0x0D1117
+export const VZ_EDGE: i32 = 0x2B3340
+export const VZ_TEXT: i32 = 0xE8ECF2
+export const VZ_DIM: i32 = 0x8C96A5
+export const VZ_FAINT: i32 = 0x4A5463
+export const VZ_GRID: i32 = 0x252C37
+export const VZ_CYAN: i32 = 0x27C3F5
+export const VZ_ORANGE: i32 = 0xFF6A33
+export const VZ_GREEN: i32 = 0x34D87A
+export const VZ_AMBER: i32 = 0xF5B83D
+export const VZ_RED: i32 = 0xEF4458
+export const VZ_STEEL: i32 = 0x7C8797
+export const VZ_STEEL_DK: i32 = 0x4B5565
+export const VZ_BLUE: i32 = 0x4C8DF6
+export const VZ_VIOLET: i32 = 0xB06BF0
+
+extern {
+    function sin(x: f64) -> f64
+    function cos(x: f64) -> f64
+}
+
+export function vzMix(a: i32, b: i32, t0: f64) -> i32 {
+    let t: f64 = hdClampF(t0, 0.0, 1.0)
+    let ar: f64 = ((a >> 16) & 255) as f64
+    let ag: f64 = ((a >> 8) & 255) as f64
+    let ab: f64 = (a & 255) as f64
+    let br: f64 = ((b >> 16) & 255) as f64
+    let bg: f64 = ((b >> 8) & 255) as f64
+    let bb: f64 = (b & 255) as f64
+    let r: i32 = (ar + (br - ar) * t + 0.5) as i32
+    let g: i32 = (ag + (bg - ag) * t + 0.5) as i32
+    let bl: i32 = (ab + (bb - ab) * t + 0.5) as i32
+    return (r << 16) | (g << 8) | bl
+}
+
+# Colour of friction heat or gas temperature: blue at 0, amber at 0.5, red at 1, white at the top.
+export function vzHeat(t: f64) -> i32 {
+    let x: f64 = hdClampF(t, 0.0, 1.0)
+    if x < 0.35 {
+        return vzMix(0x2B4A7A, VZ_AMBER, x / 0.35)
+    }
+    if x < 0.75 {
+        return vzMix(VZ_AMBER, VZ_RED, (x - 0.35) / 0.4)
+    }
+    return vzMix(VZ_RED, 0xFFE9D0, (x - 0.75) / 0.25)
+}
+
+# Torque load colour: grey for no load through the accent orange.
+export function vzLoad(f: f64) -> i32 {
+    return vzMix(VZ_STEEL_DK, VZ_ORANGE, f)
+}
+
+export function vzText(d: ptr<HudDisplay>, x: f64, y: f64, s: string, size: f64, align: i32, rgb: i32, a: f64) -> f64 {
+    hdColor(d, rgb, a)
+    return hdText(d, x, y, s, size, HD_FACE_REGULAR, align | HD_BASE)
+}
+
+export function vzTextB(d: ptr<HudDisplay>, x: f64, y: f64, s: string, size: f64, align: i32, rgb: i32, a: f64) -> f64 {
+    hdColor(d, rgb, a)
+    return hdText(d, x, y, s, size, HD_FACE_BOLD, align | HD_BASE)
+}
+
+# A number with a unit after it, right aligned at x.
+export function vzNum(d: ptr<HudDisplay>, x: f64, y: f64, v: f64, dec: i32, size: f64, align: i32, rgb: i32) -> f64 {
+    return vzTextB(d, x, y, hdNum(v, dec), size, align, rgb, 1.0)
+}
+
+# The panel body: a translucent rounded rectangle with a thin edge.
+export function vzPanel(d: ptr<HudDisplay>, x: f64, y: f64, w: f64, h: f64, alpha: f64) -> void {
+    hdColor(d, VZ_PANEL, alpha)
+    hdRRect(d, x, y, w, h, 10.0, 0.0)
+    hdColor(d, VZ_EDGE, 0.95)
+    hdRRect(d, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0, 1.0)
+}
+
+# A filled ellipse with semi-axes rx and ry, with anti-aliased edge, in points.
+export function vzEllipse(d: ptr<HudDisplay>, cx: f64, cy: f64, rx: f64, ry: f64) -> void {
+    let pcx: f64 = (cx + d.ox) * d.s
+    let pcy: f64 = (cy + d.oy) * d.s
+    let prx: f64 = rx * d.s
+    let pry: f64 = ry * d.s
+    if prx < 0.3 or pry < 0.3 {
+        return
+    }
+    let by0: i32 = hdMaxI(d.cy0, floor(pcy - pry - 1.0) as i32)
+    let by1: i32 = hdMinI(d.cy1, ceil(pcy + pry + 1.0) as i32)
+    for y in by0 to by1 step 1 {
+        let dy: f64 = (y as f64) + 0.5 - pcy
+        let t: f64 = dy / (pry + 1.0)
+        if t * t >= 1.0 {
+            continue
+        }
+        let ho: f64 = (prx + 1.0) * sqrt(1.0 - t * t)
+        let xa: i32 = hdMaxI(d.cx0, floor(pcx - ho) as i32)
+        let xb: i32 = hdMinI(d.cx1, ceil(pcx + ho) as i32)
+        # interior run from the chord of the shrunken ellipse
+        let ti: f64 = dy / (pry - 1.0)
+        let mut ia: i32 = xb
+        let mut ib: i32 = xb
+        if pry > 1.0 and prx > 1.0 and ti * ti < 1.0 {
+            let hi: f64 = (prx - 1.0) * sqrt(1.0 - ti * ti)
+            ia = hdMaxI(xa, ceil(pcx - hi) as i32)
+            ib = hdMinI(xb, floor(pcx + hi) as i32)
+            if ib > ia {
+                hdSpan(d, y, ia, ib, 1.0)
+            } else {
+                ia = xb
+                ib = xb
+            }
+        }
+        for x in xa to xb step 1 {
+            if x >= ia and x < ib {
+                continue
+            }
+            let dx: f64 = (x as f64) + 0.5 - pcx
+            let ex: f64 = dx / prx
+            let ey: f64 = dy / pry
+            let e: f64 = sqrt(ex * ex + ey * ey)
+            let gx: f64 = dx / (prx * prx)
+            let gy: f64 = dy / (pry * pry)
+            let g: f64 = sqrt(gx * gx + gy * gy) / (e + 1.0e-9)
+            hdBlendPx(d, x, y, 0.5 - (e - 1.0) / (g + 1.0e-9))
+        }
+    }
+}
+
+# Outline of an ellipse of half width hw (points), by stroking a polyline of 28 segments.
+export function vzEllipseRing(d: ptr<HudDisplay>, cx: f64, cy: f64, rx: f64, ry: f64, hw: f64) -> void {
+    let n: i32 = 28
+    let mut px: f64 = cx
+    let mut py: f64 = cy - ry
+    for i in 1 to n + 1 step 1 {
+        let a: f64 = VZ_TAU * (i as f64) / (n as f64)
+        let x: f64 = cx + rx * sin(a)
+        let y: f64 = cy - ry * cos(a)
+        hdLine(d, px, py, x, y, 2.0 * hw, HD_CAP_BUTT)
+        px = x
+        py = y
+    }
+}
+
+# Phase of gear B so that it meshes with gear A. Angles are measured as in the drawings: from the
+# upward direction toward the viewer's depth axis, the same sense for every gear. alphaA is the
+# direction from the centre of A to the centre of B and alphaB the direction from B to A. A has
+# zA teeth and a tooth centre at phiA. Gear B gets a gap at the contact when A has a tooth there.
+export function vzMeshPhase(phiA: f64, zA: i32, zB: i32, alphaA: f64, alphaB: f64) -> f64 {
+    let pa: f64 = VZ_TAU / (zA as f64)
+    let pb: f64 = VZ_TAU / (zB as f64)
+    let u: f64 = (alphaA - phiA) / pa
+    return alphaB - pb * (0.5 - u)
+}
+
+# Teeth of a gear in the oblique view. The gear lies in a plane across the shaft. A point at radius r
+# and angle a is drawn at (cx + r sin(a) st, cy - r cos(a)), where st is the sine of the view tilt, so the
+# disc is an ellipse with horizontal semi-axis r st. z is the tooth count, rp the pitch radius and mod the
+# module, all in points. The teeth are trapezoids from the root radius to the tip radius, drawn one by one
+# so that each polygon is small.
+export function vzTeeth(d: ptr<HudDisplay>, buf: ptr<f64>, cx: f64, cy: f64, st: f64, z: i32, rp: f64, mod: f64, phi: f64) -> void {
+    let pa: f64 = VZ_TAU / (z as f64)
+    let rr: f64 = rp - 1.15 * mod
+    let ro: f64 = rp + 0.95 * mod
+    let hb: f64 = 0.30 * pa
+    let ht: f64 = 0.14 * pa
+    let c1: f64 = cos(pa)
+    let s1: f64 = sin(pa)
+    # tooth centre direction, rotated one pitch at a time
+    let mut ca: f64 = cos(phi)
+    let mut sa: f64 = sin(phi)
+    let cb: f64 = cos(hb)
+    let sb: f64 = sin(hb)
+    let ct: f64 = cos(ht)
+    let stt: f64 = sin(ht)
+    for i in 0 to z step 1 {
+        # angles a - hb, a - ht, a + ht, a + hb from the sum formulas
+        buf[0] = cx + rr * (sa * cb - ca * sb) * st
+        buf[1] = cy - rr * (ca * cb + sa * sb)
+        buf[2] = cx + ro * (sa * ct - ca * stt) * st
+        buf[3] = cy - ro * (ca * ct + sa * stt)
+        buf[4] = cx + ro * (sa * ct + ca * stt) * st
+        buf[5] = cy - ro * (ca * ct - sa * stt)
+        buf[6] = cx + rr * (sa * cb + ca * sb) * st
+        buf[7] = cy - rr * (ca * cb - sa * sb)
+        hdPoly(d, buf, 4)
+        let na: f64 = sa * c1 + ca * s1
+        let nc: f64 = ca * c1 - sa * s1
+        sa = na
+        ca = nc
+    }
+}
+
+# A line chart of n samples in a rectangle, values scaled between lo and hi. samples are read with the
+# given stride from ptr v.
+export function vzChart(d: ptr<HudDisplay>, buf: ptr<f64>, x: f64, y: f64, w: f64, h: f64, v: ptr<f64>, n: i32, lo: f64, hi: f64, width: f64) -> void {
+    let span: f64 = hi - lo
+    let mut px: f64 = x
+    let mut py: f64 = y + h
+    for i in 0 to n step 1 {
+        let fx: f64 = x + w * (i as f64) / ((n - 1) as f64)
+        let fy: f64 = y + h - h * hdClampF((v[i] - lo) / span, 0.0, 1.0)
+        if i > 0 {
+            hdLine(d, px, py, fx, fy, width, HD_CAP_BUTT)
+        }
+        px = fx
+        py = fy
+    }
+}

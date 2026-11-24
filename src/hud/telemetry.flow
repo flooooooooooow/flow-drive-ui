@@ -1,0 +1,197 @@
+# @module hud.telemetry
+# The data interface of the HUD: one flat struct of scalar fields. The vehicle code fills it in one
+# place and passes it to hud_draw. Every field is an f64. NaN means the value is not available, and
+# the widgets that need it draw a dash in grey. Flags are 0 or 1. hudTelemetryNew returns a struct
+# with every field NaN, and hudTelemetryReset sets every field back to NaN, so a frame that does not
+# write a field does not keep an old value.
+#
+# Units are SI unless the name says otherwise: m, m/s, rad, rad/s, N, W, Pa, degrees Celsius for
+# temperatures, seconds for times. Signs follow docs/vehicle-metrics.md: forward speed and
+# longitudinal acceleration are positive forward, lateral acceleration and steering are positive to
+# the left, brake and throttle are 0 to 1. docs/hud.md maps every field to the telemetry column
+# and the module that produces it.
+#
+# The four wheels are in the order front left, front right, rear left, rear right. The per wheel
+# fields are stored in groups of four so the widgets can index them: group g, wheel w is the field
+# at offset 4 g + w from fz_fl_n (see hudWheel).
+# Names carry a hud prefix.
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct HudTelemetry {
+    # time and motion
+    time_s: f64,
+    speed_ms: f64,
+    accel_long_ms2: f64,
+    accel_lat_ms2: f64,
+    yaw_rate_rads: f64,
+    sideslip_rad: f64,
+    heading_rad: f64,
+    pos_x_m: f64,
+    pos_z_m: f64,
+    # driver inputs
+    throttle: f64,
+    brake: f64,
+    clutch: f64,
+    steer_wheel_rad: f64,
+    steer_lock_rad: f64,
+    # powertrain
+    rpm: f64,
+    rpm_idle: f64,
+    rpm_redline: f64,
+    rpm_shift: f64,
+    gear: f64,
+    gear_count: f64,
+    clutch_slip_rads: f64,
+    engine_torque_nm: f64,
+    engine_power_w: f64,
+    # combustion engine status
+    coolant_c: f64,
+    oil_c: f64,
+    oil_pressure_kpa: f64,
+    intake_c: f64,
+    boost_kpa: f64,
+    fuel_level: f64,
+    fuel_rate_kgs: f64,
+    fuel_used_kg: f64,
+    # electric drive status
+    is_electric: f64,
+    soc: f64,
+    battery_power_w: f64,
+    battery_current_a: f64,
+    motor_temp_c: f64,
+    pack_temp_c: f64,
+    # per wheel, group 0: normal load, N
+    fz_fl_n: f64,
+    fz_fr_n: f64,
+    fz_rl_n: f64,
+    fz_rr_n: f64,
+    # group 1: tire surface temperature, C
+    tire_surface_fl_c: f64,
+    tire_surface_fr_c: f64,
+    tire_surface_rl_c: f64,
+    tire_surface_rr_c: f64,
+    # group 2: tire carcass temperature, C
+    tire_carcass_fl_c: f64,
+    tire_carcass_fr_c: f64,
+    tire_carcass_rl_c: f64,
+    tire_carcass_rr_c: f64,
+    # group 3: tire pressure, Pa gauge
+    tire_pressure_fl_pa: f64,
+    tire_pressure_fr_pa: f64,
+    tire_pressure_rl_pa: f64,
+    tire_pressure_rr_pa: f64,
+    # group 4: brake disc temperature, C
+    brake_temp_fl_c: f64,
+    brake_temp_fr_c: f64,
+    brake_temp_rl_c: f64,
+    brake_temp_rr_c: f64,
+    # group 5: friction limit utilisation, 1 at the limit
+    util_fl: f64,
+    util_fr: f64,
+    util_rl: f64,
+    util_rr: f64,
+    # group 6: tire wear, 0 new to 1 worn out
+    wear_fl: f64,
+    wear_fr: f64,
+    wear_rl: f64,
+    wear_rr: f64,
+    # driver assists, flags that are 1 while the system is acting
+    abs_active: f64,
+    tc_active: f64,
+    esc_active: f64,
+    # warning lights and switches, flags
+    check_engine: f64,
+    oil_pressure_low: f64,
+    battery_warning: f64,
+    handbrake_on: f64,
+    seatbelt_open: f64,
+    door_open: f64,
+    lights_low: f64,
+    lights_high: f64,
+    turn_left: f64,
+    turn_right: f64,
+    hazard: f64,
+    damage: f64,
+    # cabin and environment
+    odo_m: f64,
+    trip_m: f64,
+    clock_s: f64,
+    outside_c: f64,
+    ambient_light: f64,
+    # laps and race
+    lap: f64,
+    lap_time_s: f64,
+    last_lap_s: f64,
+    best_lap_s: f64,
+    sector: f64,
+    sector1_s: f64,
+    sector2_s: f64,
+    sector3_s: f64,
+    best_sector1_s: f64,
+    best_sector2_s: f64,
+    best_sector3_s: f64,
+    delta_s: f64,
+    position: f64,
+    field_size: f64,
+    gap_ahead_s: f64,
+    gap_behind_s: f64,
+    track_progress: f64,
+    # application timing
+    frame_ms: f64,
+    physics_ms: f64,
+    draw_distance_m: f64
+}
+
+export const HUD_WHEEL_FZ: i32 = 0
+export const HUD_WHEEL_SURFACE: i32 = 1
+export const HUD_WHEEL_CARCASS: i32 = 2
+export const HUD_WHEEL_PRESSURE: i32 = 3
+export const HUD_WHEEL_BRAKE: i32 = 4
+export const HUD_WHEEL_UTIL: i32 = 5
+export const HUD_WHEEL_WEAR: i32 = 6
+
+export function hudTelemetryCount() -> i32 {
+    return (sizeof<HudTelemetry>() / 8) as i32
+}
+
+# A new struct with every field not available.
+export function hudTelemetryNew() -> ptr<HudTelemetry> {
+    let t: ptr<HudTelemetry> = calloc(1, sizeof<HudTelemetry>()) as ptr<HudTelemetry>
+    hudTelemetryReset(t)
+    return t
+}
+
+# Mark every field not available.
+export function hudTelemetryReset(t: ptr<HudTelemetry>) -> void {
+    let p: ptr<f64> = t as ptr<f64>
+    let n: i32 = hudTelemetryCount()
+    let na: f64 = 0.0 / 0.0
+    for i in 0 to n step 1 {
+        p[i] = na
+    }
+}
+
+# True when the field has a value.
+export function hudHave(v: f64) -> bool {
+    return v == v
+}
+
+# Per wheel field: group is one of HUD_WHEEL_*, wheel is 0 to 3.
+export function hudWheel(t: ptr<HudTelemetry>, group: i32, wheel: i32) -> f64 {
+    let p: ptr<f64> = &t.fz_fl_n
+    return p[4 * group + wheel]
+}
+
+export function hudSetWheel(t: ptr<HudTelemetry>, group: i32, wheel: i32, v: f64) -> void {
+    let p: ptr<f64> = &t.fz_fl_n
+    p[4 * group + wheel] = v
+}
+
+# The names of all fields in declaration order, separated by commas. The tests check this list against
+# the size of the struct and against docs/hud.md, so a new field cannot be left out of the table.
+export function hudFieldNames() -> string {
+    return "time_s,speed_ms,accel_long_ms2,accel_lat_ms2,yaw_rate_rads,sideslip_rad,heading_rad,pos_x_m,pos_z_m,throttle,brake,clutch,steer_wheel_rad,steer_lock_rad,rpm,rpm_idle,rpm_redline,rpm_shift,gear,gear_count,clutch_slip_rads,engine_torque_nm,engine_power_w,coolant_c,oil_c,oil_pressure_kpa,intake_c,boost_kpa,fuel_level,fuel_rate_kgs,fuel_used_kg,is_electric,soc,battery_power_w,battery_current_a,motor_temp_c,pack_temp_c,fz_fl_n,fz_fr_n,fz_rl_n,fz_rr_n,tire_surface_fl_c,tire_surface_fr_c,tire_surface_rl_c,tire_surface_rr_c,tire_carcass_fl_c,tire_carcass_fr_c,tire_carcass_rl_c,tire_carcass_rr_c,tire_pressure_fl_pa,tire_pressure_fr_pa,tire_pressure_rl_pa,tire_pressure_rr_pa,brake_temp_fl_c,brake_temp_fr_c,brake_temp_rl_c,brake_temp_rr_c,util_fl,util_fr,util_rl,util_rr,wear_fl,wear_fr,wear_rl,wear_rr,abs_active,tc_active,esc_active,check_engine,oil_pressure_low,battery_warning,handbrake_on,seatbelt_open,door_open,lights_low,lights_high,turn_left,turn_right,hazard,damage,odo_m,trip_m,clock_s,outside_c,ambient_light,lap,lap_time_s,last_lap_s,best_lap_s,sector,sector1_s,sector2_s,sector3_s,best_sector1_s,best_sector2_s,best_sector3_s,delta_s,position,field_size,gap_ahead_s,gap_behind_s,track_progress,frame_ms,physics_ms,draw_distance_m"
+}

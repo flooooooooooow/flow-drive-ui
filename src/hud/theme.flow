@@ -1,0 +1,235 @@
+# @module hud.theme
+# Colours and labels. The palette is a table of roles. hudThemeApply fills it for the palette and
+# the night setting of the config and sets the brightness. The labels are the words the HUD writes.
+# Every label can be replaced with hudSetLabel, so the HUD has no fixed language. Units and
+# numbers are formatted by the widgets from the config. Names carry a hud prefix.
+
+import hud.state { HudState, HUD_LABEL_N }
+import hud.config { HudConfig, HUD_PALETTE_SAFE, HUD_NIGHT_ON, HUD_NIGHT_AUTO }
+import hud.telemetry { HudTelemetry, hudHave }
+
+# Colour roles
+export const HC_BG: i32 = 0
+export const HC_PANEL: i32 = 1
+export const HC_EDGE: i32 = 2
+export const HC_TEXT: i32 = 3
+export const HC_DIM: i32 = 4
+export const HC_FAINT: i32 = 5
+export const HC_ACCENT: i32 = 6
+export const HC_GOOD: i32 = 7
+export const HC_WARN: i32 = 8
+export const HC_BAD: i32 = 9
+export const HC_INFO: i32 = 10
+export const HC_THR: i32 = 11
+export const HC_BRK: i32 = 12
+export const HC_CLU: i32 = 13
+export const HC_SHIFT_A: i32 = 14
+export const HC_SHIFT_B: i32 = 15
+export const HC_SHIFT_C: i32 = 16
+export const HC_NEEDLE: i32 = 17
+export const HC_TIRE_COLD: i32 = 18
+export const HC_TIRE_OK: i32 = 19
+export const HC_TIRE_HOT: i32 = 20
+export const HC_GRID: i32 = 21
+export const HC_BEST: i32 = 22
+export const HC_FASTER: i32 = 23
+export const HC_SLOWER: i32 = 24
+
+# Label ids
+export const HL_RPM: i32 = 0
+export const HL_SPEED_KMH: i32 = 1
+export const HL_SPEED_MPH: i32 = 2
+export const HL_ODO: i32 = 3
+export const HL_TRIP: i32 = 4
+export const HL_LAP: i32 = 5
+export const HL_LAST: i32 = 6
+export const HL_BEST: i32 = 7
+export const HL_DELTA: i32 = 8
+export const HL_SECTOR: i32 = 9
+export const HL_POS: i32 = 10
+export const HL_COOLANT: i32 = 11
+export const HL_OIL: i32 = 12
+export const HL_INTAKE: i32 = 13
+export const HL_BOOST: i32 = 14
+export const HL_FUEL: i32 = 15
+export const HL_NOW: i32 = 16
+export const HL_AVG: i32 = 17
+export const HL_SOC: i32 = 18
+export const HL_POWER: i32 = 19
+export const HL_REGEN: i32 = 20
+export const HL_MOTOR: i32 = 21
+export const HL_PACK: i32 = 22
+export const HL_THROTTLE: i32 = 23
+export const HL_BRAKE: i32 = 24
+export const HL_CLUTCH: i32 = 25
+export const HL_STEER: i32 = 26
+export const HL_LAT: i32 = 27
+export const HL_LONG: i32 = 28
+export const HL_TIRES: i32 = 29
+export const HL_LOAD: i32 = 30
+export const HL_SLIP: i32 = 31
+export const HL_WEAR: i32 = 32
+export const HL_GAP_AHEAD: i32 = 33
+export const HL_GAP_BEHIND: i32 = 34
+export const HL_FRAME: i32 = 35
+export const HL_PHYSICS: i32 = 36
+export const HL_HUD: i32 = 37
+export const HL_RESOLUTION: i32 = 38
+export const HL_DRAW_DIST: i32 = 39
+export const HL_SPEED: i32 = 40
+export const HL_TRIP_PAGE: i32 = 41
+export const HL_TIRE_PAGE: i32 = 42
+export const HL_DRIVE_PAGE: i32 = 43
+export const HL_POWER_PAGE: i32 = 44
+export const HL_CLUTCH_SLIP: i32 = 45
+export const HL_KMH: i32 = 46
+export const HL_MPH: i32 = 47
+export const HL_KM: i32 = 48
+export const HL_MI: i32 = 49
+export const HL_L100: i32 = 50
+export const HL_KML: i32 = 51
+export const HL_MPG: i32 = 52
+export const HL_LAPS: i32 = 53
+export const HL_TEMP: i32 = 54
+export const HL_GEAR: i32 = 55
+
+export function hudLabel(s: ptr<HudState>, id: i32) -> string {
+    if id >= 0 and id < HUD_LABEL_N and s.labels[id] != null {
+        return s.labels[id] as string
+    }
+    if id == HL_RPM { return "RPM" }
+    if id == HL_SPEED_KMH { return "km/h" }
+    if id == HL_SPEED_MPH { return "mph" }
+    if id == HL_ODO { return "ODO" }
+    if id == HL_TRIP { return "TRIP" }
+    if id == HL_LAP { return "LAP" }
+    if id == HL_LAST { return "LAST" }
+    if id == HL_BEST { return "BEST" }
+    if id == HL_DELTA { return "DELTA" }
+    if id == HL_SECTOR { return "S" }
+    if id == HL_POS { return "POS" }
+    if id == HL_COOLANT { return "COOLANT" }
+    if id == HL_OIL { return "OIL" }
+    if id == HL_INTAKE { return "INTAKE" }
+    if id == HL_BOOST { return "BOOST" }
+    if id == HL_FUEL { return "FUEL" }
+    if id == HL_NOW { return "NOW" }
+    if id == HL_AVG { return "AVG" }
+    if id == HL_SOC { return "BATTERY" }
+    if id == HL_POWER { return "POWER" }
+    if id == HL_REGEN { return "REGEN" }
+    if id == HL_MOTOR { return "MOTOR" }
+    if id == HL_PACK { return "PACK" }
+    if id == HL_THROTTLE { return "THR" }
+    if id == HL_BRAKE { return "BRK" }
+    if id == HL_CLUTCH { return "CLT" }
+    if id == HL_STEER { return "STEER" }
+    if id == HL_LAT { return "LAT" }
+    if id == HL_LONG { return "LONG" }
+    if id == HL_TIRES { return "TIRES" }
+    if id == HL_LOAD { return "LOAD" }
+    if id == HL_SLIP { return "GRIP" }
+    if id == HL_WEAR { return "WEAR" }
+    if id == HL_GAP_AHEAD { return "AHEAD" }
+    if id == HL_GAP_BEHIND { return "BEHIND" }
+    if id == HL_FRAME { return "FRAME" }
+    if id == HL_PHYSICS { return "PHYSICS" }
+    if id == HL_HUD { return "HUD" }
+    if id == HL_RESOLUTION { return "RESOLUTION" }
+    if id == HL_DRAW_DIST { return "DRAW DIST" }
+    if id == HL_SPEED { return "SPEED" }
+    if id == HL_TRIP_PAGE { return "TRIP" }
+    if id == HL_TIRE_PAGE { return "TIRES" }
+    if id == HL_DRIVE_PAGE { return "DRIVE" }
+    if id == HL_POWER_PAGE { return "POWER" }
+    if id == HL_CLUTCH_SLIP { return "CLUTCH" }
+    if id == HL_KMH { return "km/h" }
+    if id == HL_MPH { return "mph" }
+    if id == HL_KM { return "km" }
+    if id == HL_MI { return "mi" }
+    if id == HL_L100 { return "L/100km" }
+    if id == HL_KML { return "km/L" }
+    if id == HL_MPG { return "mpg" }
+    if id == HL_LAPS { return "LAPS" }
+    if id == HL_TEMP { return "TEMP" }
+    if id == HL_GEAR { return "GEAR" }
+    return ""
+}
+
+function hudSetPalette(p: ptr<i32>, safe: bool) -> void {
+    p[HC_BG] = 0x0A0D11
+    p[HC_PANEL] = 0x11151B
+    p[HC_EDGE] = 0x2C343F
+    p[HC_TEXT] = 0xF2F5F9
+    p[HC_DIM] = 0x8E99A8
+    p[HC_FAINT] = 0x29303A
+    p[HC_ACCENT] = 0x2BC8FF
+    p[HC_NEEDLE] = 0xFF6A3A
+    p[HC_GRID] = 0x1E252E
+    if not safe {
+        p[HC_GOOD] = 0x35D96A
+        p[HC_WARN] = 0xFFB02E
+        p[HC_BAD] = 0xFF3B4A
+        p[HC_INFO] = 0x4DA3FF
+        p[HC_THR] = 0x35D96A
+        p[HC_BRK] = 0xFF3B4A
+        p[HC_CLU] = 0x4DA3FF
+        p[HC_SHIFT_A] = 0x35D96A
+        p[HC_SHIFT_B] = 0xFFB02E
+        p[HC_SHIFT_C] = 0xFF3B4A
+        p[HC_TIRE_COLD] = 0x3C7DFF
+        p[HC_TIRE_OK] = 0x35D96A
+        p[HC_TIRE_HOT] = 0xFF3B4A
+        p[HC_BEST] = 0xC77DFF
+        p[HC_FASTER] = 0x35D96A
+        p[HC_SLOWER] = 0xFF3B4A
+    } else {
+        # Okabe and Ito colours: they stay apart for red-green and blue-yellow colour vision
+        p[HC_GOOD] = 0x56B4E9
+        p[HC_WARN] = 0xF0E442
+        p[HC_BAD] = 0xE69F00
+        p[HC_INFO] = 0x56B4E9
+        p[HC_THR] = 0x56B4E9
+        p[HC_BRK] = 0xE69F00
+        p[HC_CLU] = 0xCC79A7
+        p[HC_SHIFT_A] = 0x56B4E9
+        p[HC_SHIFT_B] = 0xF0E442
+        p[HC_SHIFT_C] = 0xFFFFFF
+        p[HC_TIRE_COLD] = 0x2E7FD0
+        p[HC_TIRE_OK] = 0xF2F2F2
+        p[HC_TIRE_HOT] = 0xE69F00
+        p[HC_BEST] = 0xCC79A7
+        p[HC_FASTER] = 0x56B4E9
+        p[HC_SLOWER] = 0xE69F00
+    }
+}
+
+# Set the palette and the brightness for this frame from the config and the telemetry.
+export function hudThemeApply(s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> void {
+    hudSetPalette(s.pal, c.palette == HUD_PALETTE_SAFE)
+    s.palette = c.palette
+    let mut night: bool = c.night == HUD_NIGHT_ON
+    let mut b: f64 = c.brightness
+    if c.night == HUD_NIGHT_AUTO {
+        if hudHave(t.ambient_light) {
+            night = t.ambient_light < 0.3
+        } elif hudHave(t.clock_s) {
+            let h: f64 = t.clock_s / 3600.0
+            night = h < 6.0 or h >= 20.0
+        }
+    }
+    if c.auto_brightness != 0 and hudHave(t.ambient_light) {
+        b = b * (0.4 + 0.6 * t.ambient_light)
+    }
+    if night {
+        b = b * 0.45
+    }
+    s.night = night
+    if b < 0.05 {
+        b = 0.05
+    }
+    if b > 1.0 {
+        b = 1.0
+    }
+    s.bright = b
+}

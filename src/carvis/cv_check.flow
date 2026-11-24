@@ -1,0 +1,121 @@
+# @module carvis.cv_check
+# Helpers for the carvis tests: image masks and sums, mesh statistics.
+
+import carvis.cv_mesh { CvMesh }
+
+extern {
+    function sqrtf(x: f32) -> f32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# Marks the pixels where two RGB images differ by more than thr (sum of the three channel differences).
+# Returns the number of marked pixels.
+export function cvChkMask(a: ptr<u8>, b: ptr<u8>, n: i32, thr: i32, out: ptr<u8>) -> i32 {
+    let mut cnt: i32 = 0
+    for i in 0 to n {
+        let mut d: i32 = 0
+        for c in 0 to 3 {
+            let x: i32 = (a[i * 3 + c] as i32) - (b[i * 3 + c] as i32)
+            if x < 0 {
+                d = d - x
+            } else {
+                d = d + x
+            }
+        }
+        if d > thr {
+            out[i] = 1
+            cnt = cnt + 1
+        } else {
+            out[i] = 0
+        }
+    }
+    return cnt
+}
+
+export function cvChkLuma(img: ptr<u8>, mask: ptr<u8>, n: i32) -> f64 {
+    let mut s: f64 = 0.0
+    let mut c: i32 = 0
+    for i in 0 to n {
+        if mask[i] != 0 {
+            s = s + 0.2126 * (img[i * 3] as f64) + 0.7152 * (img[i * 3 + 1] as f64) + 0.0722 * (img[i * 3 + 2] as f64)
+            c = c + 1
+        }
+    }
+    if c == 0 {
+        return 0.0
+    }
+    return s / (c as f64)
+}
+
+# FNV-1a 64 bit hash of n bytes, folded to 32 bits for printing.
+export function cvChkHash(p: ptr<u8>, n: i32) -> i64 {
+    let mut h: u64 = 14695981039346656037
+    for i in 0 to n {
+        h = (h ^ (p[i] as u64)) * 1099511628211
+    }
+    return (h & 4294967295) as i64
+}
+
+# Largest deviation of a vertex normal length from 1, over the vertices that a triangle uses.
+export function cvChkNormalLength(m: ptr<CvMesh>) -> f64 {
+    let mut worst: f64 = 0.0
+    let used: ptr<u8> = calloc((m.nv + 1) as i64, 1) as ptr<u8>
+    for c in 0 to m.nt * 3 {
+        used[m.idx[c]] = 1
+    }
+    for v in 0 to m.nv {
+        if used[v] == 0 {
+            continue
+        }
+        let x: f32 = m.nrm[v * 3]
+        let y: f32 = m.nrm[v * 3 + 1]
+        let z: f32 = m.nrm[v * 3 + 2]
+        let l: f64 = sqrtf(x * x + y * y + z * z) as f64
+        let mut d: f64 = l - 1.0
+        if d < 0.0 {
+            d = 0.0 - d
+        }
+        if d > worst {
+            worst = d
+        }
+    }
+    return worst
+}
+
+# Fraction of triangle corners (of the selected groups) whose vertex normal lies in the hemisphere of the
+# face normal from the winding.
+export function cvChkWindingAgree(m: ptr<CvMesh>, mask: i32) -> f64 {
+    let mut agree: i32 = 0
+    let mut total: i32 = 0
+    for t in 0 to m.nt {
+        if ((mask >> m.tmat[t]) & 1) == 0 {
+            continue
+        }
+        let a: i32 = m.idx[t * 3]
+        let b: i32 = m.idx[t * 3 + 1]
+        let c: i32 = m.idx[t * 3 + 2]
+        let e1x: f32 = m.pos[b * 3] - m.pos[a * 3]
+        let e1y: f32 = m.pos[b * 3 + 1] - m.pos[a * 3 + 1]
+        let e1z: f32 = m.pos[b * 3 + 2] - m.pos[a * 3 + 2]
+        let e2x: f32 = m.pos[c * 3] - m.pos[a * 3]
+        let e2y: f32 = m.pos[c * 3 + 1] - m.pos[a * 3 + 1]
+        let e2z: f32 = m.pos[c * 3 + 2] - m.pos[a * 3 + 2]
+        let nx: f32 = e1y * e2z - e1z * e2y
+        let ny: f32 = e1z * e2x - e1x * e2z
+        let nz: f32 = e1x * e2y - e1y * e2x
+        if nx * nx + ny * ny + nz * nz < 1.0e-16 {
+            continue
+        }
+        for k in 0 to 3 {
+            let v: i32 = m.idx[t * 3 + k]
+            total = total + 1
+            if nx * m.nrm[v * 3] + ny * m.nrm[v * 3 + 1] + nz * m.nrm[v * 3 + 2] > 0.0 {
+                agree = agree + 1
+            }
+        }
+    }
+    if total == 0 {
+        return 1.0
+    }
+    return (agree as f64) / (total as f64)
+}

@@ -1,0 +1,66 @@
+# @module carvis.cv_cars
+# The cars that ship with carvis: their dimensions in the vehicle frame and how to load them.
+#
+# concept: a sports car converted from the open licence glTF asset (docs/car-visuals.md). Its numbers are
+# measured on the converted mesh by tools/carvis_gltf.py (concept_car.json). The centre of mass position is
+# an assumption: 44 percent of the weight on the front axle and 0.46 m above the ground.
+
+import carvis.cv_spec { CvSpec }
+import carvis.cv_model { CvModel, cvModelImport }
+import vehicle.hifi { HvParams }
+
+export const CV_CAR_CONCEPT: i32 = 0
+
+# Centre of mass of the concept car: height above the ground and distance behind the middle of the
+# wheelbase (assumed).
+export const CV_CONCEPT_CGY: f64 = 0.46
+export const CV_CONCEPT_CGX: f64 = -0.168
+
+export function cvSpecConcept() -> CvSpec {
+    let cgx: f64 = CV_CONCEPT_CGX
+    let cgy: f64 = CV_CONCEPT_CGY
+    return CvSpec {
+        style: 4, wheelbase: 2.798, xRear: -1.399 - cgx, xFront: 1.399 - cgx, track: 1.958, tyreR: 0.384, tyreW: 0.280, rimR: 0.3033,
+        hubY: 0.384 - cgy, groundY: 0.0 - cgy, xTail: -2.03 - cgx, xNose: 2.33 - cgx, length: 4.36, width: 2.0, height: 1.15
+    }
+}
+
+# Loads the concept car from dir (assets/cars).
+export function cvLoadConcept(dir: string) -> CvModel {
+    return cvModelImport(dir, "concept", cvSpecConcept(), 0.0 - CV_CONCEPT_CGX, 0.0 - CV_CONCEPT_CGY, 40.0)
+}
+
+export const CV_CAR_SALOON: i32 = 1
+
+# The saloon of the vehicle presets (vehicle.hifipreset hpSaloon, the car of the drive example) with the body of
+# the converted Chrono sedan mesh, stretched along x so its wheel arches sit on the axles of the preset
+# (tools/carvis_objconv.py, warp). Wheels are generated (cv_wheel) from the preset tyre at its loaded radius (the hub height above the ground), so the
+# tyre sits on the road and clears the arch.
+export function cvSpecSaloon(p: HvParams) -> CvSpec {
+    let wb: f64 = p.k0.wc0.x - p.k2.wc0.x
+    let gy: f64 = 0.0 - p.k0.cgHeight
+    return CvSpec {
+        style: 5, wheelbase: wb, xRear: p.k2.wc0.x, xFront: p.k0.wc0.x, track: p.k1.wc0.z - p.k0.wc0.z, tyreR: 0.2975, tyreW: 0.205,
+        rimR: p.tire.rimRadius, hubY: 0.5 * (p.k0.wc0.y + p.k2.wc0.y), groundY: gy, xTail: -2.447, xNose: 2.282, length: 4.729, width: 1.79, height: 1.547 + gy * 0.0 + 0.0
+    }
+}
+
+export function cvLoadSaloon(dir: string, p: HvParams) -> CvModel {
+    let sp: CvSpec = cvSpecSaloon(p)
+    return cvModelImport(dir, "saloon", sp, sp.xFront - 1.3, sp.groundY, 40.0)
+}
+
+# Specs in the car file frame (ground at y = 0, origin at the middle of the wheelbase), used by the bake.
+export function cvSpecConceptFile() -> CvSpec {
+    return CvSpec {
+        style: 4, wheelbase: 2.798, xRear: -1.399, xFront: 1.399, track: 1.958, tyreR: 0.384, tyreW: 0.280, rimR: 0.3033,
+        hubY: 0.384, groundY: 0.0, xTail: -2.03, xNose: 2.33, length: 4.36, width: 2.0, height: 1.15
+    }
+}
+
+export function cvSpecSaloonFile() -> CvSpec {
+    return CvSpec {
+        style: 5, wheelbase: 2.6, xRear: -1.3, xFront: 1.3, track: 1.55, tyreR: 0.2975, tyreW: 0.205, rimR: 0.1905,
+        hubY: 0.296, groundY: 0.0, xTail: -2.347, xNose: 2.382, length: 4.729, width: 1.79, height: 1.547
+    }
+}

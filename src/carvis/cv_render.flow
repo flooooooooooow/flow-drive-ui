@@ -1,0 +1,1436 @@
+# @module carvis.cv_render
+# The car pass of the world renderer: transform, bin and shade the car per pixel.
+#
+# The world rasteriser (render.raster) interpolates one colour per vertex. The car needs more: smooth normals,
+# paint with a clear coat, reflections of the sky, glass and lamps. This pass runs after the world bands are
+# drawn and before the resolve filter, on the same worker threads (rr_set_overlay), reads the world depth
+# buffer, and writes colour and depth into the world frame. The edge filter of the resolve stage then
+# smooths the silhouette together with the rest of the picture.
+#
+# Stages. cvDrawCar runs on the main thread: it transforms the vertices of the body and the four wheels
+# into screen space with the camera of the world frame, bins triangles by band of rows, and queues the
+# shadow. The worker threads then take bands with an atomic counter, scan the triangles of the band and
+# shade each covered pixel (cvShade). Three triangle lists run in order in each band: opaque, glass seen from
+# behind, glass seen from the front.
+#
+# Colour is computed in linear light: display colours of the world (sky, paint) are squared on the way in and
+# the result is square rooted on the way out. Frame: world +Y up. The car is in the vehicle frame.
+
+import "stdlib/concurrent.flow"
+import vehicle.vmath { Vec3d, Mat3d, Quatd, vec, vadd, mfromq, mmul, mvec }
+import vehicle.hifi { HvState, HvCorner }
+import carvis.cv_util { cvAllocF, cvAllocF32, cvAllocI, cvSmooth }
+import carvis.cv_mesh { CvMesh, cvMeshNew, CV_BODY, CV_UNDER, CV_INTERIOR, CV_MIRRORGLASS, CV_TYRE, CV_RIM, CV_DISC, CV_CALIPER, CV_HUB, CV_PLATE, CV_SUSP, CV_BLUR, CV_LAMP, CV_GLASS, CV_PAINT2, CV_TRIM, CV_METAL, CV_BRAKELAMP, CV_SIGNAL, CV_WHEEL_MARK, CV_NGROUPS }
+import carvis.cv_model { CvModel }
+import carvis.cv_shadow { cvShadowQueue }
+import carvis.cv_susp { cvSuspBuild }
+import render.raster { rr_env, rr_depth_ptr, rr_color_ptr, rr_set_overlay, rr_now_ms }
+
+extern {
+    function sqrtf(x: f32) -> f32
+    function expf(x: f32) -> f32
+    function powf(x: f32, y: f32) -> f32
+    function floorf(x: f32) -> f32
+    function ceilf(x: f32) -> f32
+    function sinf(x: f32) -> f32
+    function cosf(x: f32) -> f32
+    function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+}
+
+export struct CvView {
+    camX: f64,
+    camY: f64,
+    camZ: f64
+}
+
+# head: 0 off, 1 low beam, 2 high beam. blink is the blink clock in seconds (the indicators are lit during
+# the first half of every second).
+export struct CvLights {
+    head: i32,
+    brake: bool,
+    reverse: bool,
+    left: bool,
+    right: bool,
+    blink: f64
+}
+
+# Paint: base colour in display (sRGB like) 0 to 1, metallic flake amount 0 to 1, clear coat 0 to 1.
+export struct CvPaint {
+    r: f64,
+    g: f64,
+    b: f64,
+    flake: f64,
+    clear: f64
+}
+
+const ST: i32 = 12
+const VCAP: i32 = 260000
+const TCAP: i32 = 340000
+const NBMAX: i32 = 600
+const BANDH: i32 = 8
+const MAXTH: i32 = 16
+
+let mut cv_ready: bool = false
+let mut cv_active: bool = false
+let mut cv_env: ptr<f32> = null
+let mut cv_va: ptr<f32> = null
+let mut cv_sc: ptr<f32> = null
+let mut cv_nv: i32 = 0
+let mut cv_tri: ptr<i32> = null
+let mut cv_nt: i32 = 0
+let mut cv_cnt: ptr<i32> = null
+let mut cv_start: ptr<i32> = null
+let mut cv_list: ptr<i32> = null
+let mut cv_listCap: i32 = 0
+let mut cv_nb: i32 = 0
+let mut cv_counter: ptr<i32> = null
+let mut cv_done: ptr<i32> = null
+let mut cv_scratch: ptr<f32> = null
+let mut cv_threads: ptr<Thread> = null
+let mut cv_w: i32 = 0
+let mut cv_h: i32 = 0
+let mut cv_fpx: f32 = 1.0
+let mut cv_fpy: f32 = 1.0
+let mut cv_rx: f32 = 1.0
+let mut cv_ry: f32 = 0.0
+let mut cv_rz: f32 = 0.0
+let mut cv_ux: f32 = 0.0
+let mut cv_uy: f32 = 1.0
+let mut cv_uz: f32 = 0.0
+let mut cv_fx: f32 = 0.0
+let mut cv_fy: f32 = 0.0
+let mut cv_fz: f32 = 1.0
+let mut cv_Lx: f32 = 0.0
+let mut cv_Ly: f32 = 1.0
+let mut cv_Lz: f32 = 0.0
+let mut cv_sunr: f32 = 1.0
+let mut cv_sung: f32 = 1.0
+let mut cv_sunb: f32 = 1.0
+let mut cv_ambr: f32 = 0.3
+let mut cv_ambg: f32 = 0.3
+let mut cv_ambb: f32 = 0.3
+let mut cv_zr: f32 = 0.2
+let mut cv_zg: f32 = 0.4
+let mut cv_zb: f32 = 0.8
+let mut cv_hr: f32 = 0.7
+let mut cv_hg: f32 = 0.8
+let mut cv_hb: f32 = 0.9
+let mut cv_glow: f32 = 1.0
+let mut cv_fogk: f32 = 0.0
+let mut cv_pr: f32 = 0.5
+let mut cv_pg: f32 = 0.0
+let mut cv_pb: f32 = 0.0
+let mut cv_flake: f32 = 0.5
+let mut cv_clear: f32 = 1.0
+let mut cv_head: i32 = 0
+let mut cv_brake: bool = false
+let mut cv_rev: bool = false
+let mut cv_sigL: bool = false
+let mut cv_sigR: bool = false
+let mut cv_tyreR: f32 = 0.31
+let mut cv_proc: bool = false
+let mut cv_nwin: i32 = 0
+let mut cv_win: ptr<f32> = null
+let mut cv_lastTris: i32 = 0
+let mut cv_lastLod: i32 = 0
+let mut cv_forceLod: i32 = -1
+let mut cv_exposure: f32 = 1.0
+let mut cv_len: f32 = 4.5
+let mut cv_tmp: ptr<i32> = null
+let mut cv_ms: ptr<f64> = null
+let mut cv_susMesh: ptr<CvMesh> = null
+let mut cv_mat: ptr<f64> = null
+
+# Selectable body colours: name, red, green, blue (display values), flake, clear coat.
+export function cvPaintCount() -> i32 {
+    return 12
+}
+
+export function cvPaintName(i: i32) -> string {
+    if i == 0 {
+        return "Signal red"
+    }
+    if i == 1 {
+        return "Pearl white"
+    }
+    if i == 2 {
+        return "Graphite"
+    }
+    if i == 3 {
+        return "Midnight blue"
+    }
+    if i == 4 {
+        return "Racing green"
+    }
+    if i == 5 {
+        return "Silver"
+    }
+    if i == 6 {
+        return "Solar yellow"
+    }
+    if i == 7 {
+        return "Burnt orange"
+    }
+    if i == 8 {
+        return "Deep violet"
+    }
+    if i == 9 {
+        return "Satin black"
+    }
+    if i == 10 {
+        return "Sky blue"
+    }
+    return "Champagne"
+}
+
+export function cvPaint(i: i32) -> CvPaint {
+    let k: i32 = ((i % 12) + 12) % 12
+    if k == 0 {
+        return CvPaint { r: 0.70, g: 0.04, b: 0.05, flake: 0.5, clear: 1.0 }
+    }
+    if k == 1 {
+        return CvPaint { r: 0.92, g: 0.92, b: 0.90, flake: 0.25, clear: 1.0 }
+    }
+    if k == 2 {
+        return CvPaint { r: 0.18, g: 0.19, b: 0.21, flake: 0.7, clear: 1.0 }
+    }
+    if k == 3 {
+        return CvPaint { r: 0.05, g: 0.10, b: 0.34, flake: 0.7, clear: 1.0 }
+    }
+    if k == 4 {
+        return CvPaint { r: 0.04, g: 0.26, b: 0.14, flake: 0.5, clear: 1.0 }
+    }
+    if k == 5 {
+        return CvPaint { r: 0.62, g: 0.64, b: 0.67, flake: 0.9, clear: 1.0 }
+    }
+    if k == 6 {
+        return CvPaint { r: 0.95, g: 0.76, b: 0.05, flake: 0.3, clear: 1.0 }
+    }
+    if k == 7 {
+        return CvPaint { r: 0.86, g: 0.32, b: 0.04, flake: 0.5, clear: 1.0 }
+    }
+    if k == 8 {
+        return CvPaint { r: 0.26, g: 0.08, b: 0.40, flake: 0.8, clear: 1.0 }
+    }
+    if k == 9 {
+        return CvPaint { r: 0.025, g: 0.025, b: 0.028, flake: 0.2, clear: 0.6 }
+    }
+    if k == 10 {
+        return CvPaint { r: 0.30, g: 0.55, b: 0.85, flake: 0.6, clear: 1.0 }
+    }
+    return CvPaint { r: 0.72, g: 0.60, b: 0.44, flake: 0.8, clear: 1.0 }
+}
+
+# Packs a paint colour to 0xBBGGRR, the quantisation of the frame buffer.
+export function cvPaintPack(p: CvPaint) -> u32 {
+    let r: u32 = (p.r * 255.0 + 0.5) as u32
+    let g: u32 = (p.g * 255.0 + 0.5) as u32
+    let b: u32 = (p.b * 255.0 + 0.5) as u32
+    return r | (g << 8) | (b << 16)
+}
+
+export function cvPaintUnpack(c: u32, p: CvPaint) -> CvPaint {
+    return CvPaint { r: ((c & 255) as f64) / 255.0, g: (((c >> 8) & 255) as f64) / 255.0, b: (((c >> 16) & 255) as f64) / 255.0, flake: p.flake, clear: p.clear }
+}
+
+# Milliseconds of the main thread work of the last cvDrawCar: 0 transform, 1 binning, 2 shadow.
+export function cvLastMs(k: i32) -> f64 {
+    if cv_ms == null {
+        return 0.0
+    }
+    return cv_ms[k]
+}
+
+export function cvSetForceLod(l: i32) -> void {
+    cv_forceLod = l
+}
+
+export function cvLastTriangles() -> i32 {
+    return cv_lastTris
+}
+
+export function cvLastLod() -> i32 {
+    return cv_lastLod
+}
+
+export function cvSetExposure(e: f64) -> void {
+    cv_exposure = e as f32
+}
+
+# ---- small helpers ------------------------------------------------------------------------------------
+
+function cvSat(x: f32) -> f32 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+function cvMinF(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function cvMaxF(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function cvSmoothF(a: f32, b: f32, x: f32) -> f32 {
+    let t: f32 = cvSat((x - a) / (b - a))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+function cvHashF(x: f32, y: f32, z: f32) -> f32 {
+    let a: u32 = (floorf(x) as i32) as u32
+    let b: u32 = (floorf(y) as i32) as u32
+    let c: u32 = (floorf(z) as i32) as u32
+    let mut h: u32 = a * 374761393 + b * 668265263 + c * 2147483647
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    return ((h & 65535) as f32) / 65536.0
+}
+
+# x to the power 2^k by repeated squaring (the specular exponents are rounded to powers of two).
+function cvPow2(x: f32, k: i32) -> f32 {
+    let mut y: f32 = x
+    for i in 0 to k {
+        y = y * y
+    }
+    return y
+}
+
+function cvInit() -> void {
+    if cv_ready {
+        return
+    }
+    cv_env = cvAllocF32(40)
+    cv_va = cvAllocF32(VCAP * ST)
+    cv_sc = cvAllocF32(VCAP * 4)
+    cv_tri = cvAllocI(TCAP * 4)
+    cv_cnt = cvAllocI(3 * NBMAX + 4)
+    cv_start = cvAllocI(3 * NBMAX + 8)
+    cv_listCap = TCAP * 6
+    cv_list = cvAllocI(cv_listCap)
+    cv_counter = cvAllocI(32)
+    cv_done = cvAllocI(32)
+    cv_scratch = cvAllocF32(MAXTH * 64)
+    cv_susMesh = cvMeshNew(9000, 12000)
+    cv_mat = cvAllocF(16 * 9)
+    cv_ms = cvAllocF(8)
+    cv_tmp = cvAllocI(TCAP * 3)
+    cv_win = cvAllocF32(64)
+    cv_ready = true
+    rr_set_overlay(cvOverlay as ptr<i8>)
+}
+
+# ---- sky and reflections -------------------------------------------------------------------------------
+
+# Linear radiance of the sky and ground in direction (dx, dy, dz), a unit vector. The sky is the gradient and
+# sun glow that render.raster paints. Below the horizon the ground is a dark asphalt lit by the sun, which
+# gives the cheap ground reflection. A dark band just above the horizon stands for the tree line, so the
+# paint reflects something where the sky meets the land.
+function cvEnvRad(dx: f32, dy: f32, dz: f32, rough: f32, out: ptr<f32>) -> void {
+    let hr: f32 = cv_hr * cv_hr
+    let hg: f32 = cv_hg * cv_hg
+    let hb: f32 = cv_hb * cv_hb
+    let sd: f32 = dx * cv_Lx + dy * cv_Ly + dz * cv_Lz
+    let mut r: f32 = 0.0
+    let mut g: f32 = 0.0
+    let mut b: f32 = 0.0
+    if dy >= 0.0 {
+        let t: f32 = sqrtf(sqrtf(dy))
+        let zr: f32 = cv_zr * cv_zr
+        let zg: f32 = cv_zg * cv_zg
+        let zb: f32 = cv_zb * cv_zb
+        let occ: f32 = 0.42 + 0.58 * cvSmoothF(0.0, 0.12, dy)
+        r = (hr + (zr - hr) * t) * occ
+        g = (hg + (zg - hg) * t) * occ
+        b = (hb + (zb - hb) * t) * occ
+        if sd > 0.0 {
+            let s2: f32 = sd * sd
+            let s4: f32 = s2 * s2
+            let s8: f32 = s4 * s4
+            let s16: f32 = s8 * s8
+            let mut gl: f32 = (s16 * s16 * 0.35 + s8 * 0.12 * (1.0 - t)) * cv_glow
+            if sd > 0.99985 and rough < 0.2 {
+                gl = gl + 3.0 * cv_glow
+            }
+            r = r + gl * cv_sunr
+            g = g + gl * cv_sung
+            b = b + gl * cv_sunb
+        }
+    } else {
+        let lit: f32 = cvMaxF(cv_Ly, 0.0)
+        let gr: f32 = 0.075 * (cv_ambr + cv_sunr * lit * 0.8)
+        let gg: f32 = 0.075 * (cv_ambg + cv_sung * lit * 0.8)
+        let gb: f32 = 0.08 * (cv_ambb + cv_sunb * lit * 0.8)
+        let k: f32 = cvSmoothF(0.0, 0.30, 0.0 - dy)
+        r = hr * 0.42 * (1.0 - k) + gr * k
+        g = hg * 0.42 * (1.0 - k) + gg * k
+        b = hb * 0.42 * (1.0 - k) + gb * k
+    }
+    if rough > 0.0 {
+        let ar: f32 = (hr + cv_zr * cv_zr) * 0.4
+        let ag: f32 = (hg + cv_zg * cv_zg) * 0.4
+        let ab: f32 = (hb + cv_zb * cv_zb) * 0.4
+        let k: f32 = rough * 0.7
+        r = r + (ar - r) * k
+        g = g + (ag - g) * k
+        b = b + (ab - b) * k
+    }
+    out[0] = r
+    out[1] = g
+    out[2] = b
+}
+
+# ---- masks on the generated body ----------------------------------------------------------------------
+
+# Coverage 0 to 1 of the window polygons at the surface parameters (u metres from the tail, v round the half
+# section). The polygons are convex quads: four corners (u, v) each. Distances are in metres, with the v
+# axis scaled to metres by the length of a half section.
+function cvWindowCover(u: f32, v: f32) -> f32 {
+    let mut best: f32 = 0.0
+    for k in 0 to cv_nwin {
+        let o: i32 = k * 8
+        let mut dmin: f32 = 1.0e9
+        for e in 0 to 4 {
+            let e1: i32 = (e + 1) % 4
+            let ax: f32 = cv_win[o + e * 2]
+            let ay: f32 = cv_win[o + e * 2 + 1] * 3.0
+            let bx: f32 = cv_win[o + e1 * 2]
+            let by: f32 = cv_win[o + e1 * 2 + 1] * 3.0
+            let ex: f32 = bx - ax
+            let ey: f32 = by - ay
+            let l: f32 = sqrtf(ex * ex + ey * ey)
+            let d: f32 = (ex * (v * 3.0 - ay) - ey * (u - ax)) / l
+            if d < dmin {
+                dmin = d
+            }
+        }
+        let c: f32 = cvSmoothF(-0.004, 0.004, dmin)
+        if c > best {
+            best = c
+        }
+    }
+    return best
+}
+
+# ---- shading -------------------------------------------------------------------------------------------
+
+# Scratch layout per thread (floats): 0 to 2 normal, 3 to 5 object position, 6 ao, 7 to 9 colour, 10 and 11
+# the two vertex parameters, 12 to 14 the position relative to the eye (world axes), 15 depth z.
+# Outputs: 16 to 18 linear colour, 19 alpha (1 opaque; for glass the transmitted fraction, with 16 to 18 the
+# light added on top).
+function cvTone(x: f32) -> f32 {
+    let y: f32 = x * cv_exposure
+    if y < 0.7 {
+        return y
+    }
+    let t: f32 = (y - 0.7) * (1.0 / 0.3)
+    return 0.7 + 0.3 * t / (1.0 + t)
+}
+
+function cvPackLin(r: f32, g: f32, b: f32) -> u32 {
+    let ri: u32 = (cvSat(sqrtf(cvTone(r))) * 255.0 + 0.5) as u32
+    let gi: u32 = (cvSat(sqrtf(cvTone(g))) * 255.0 + 0.5) as u32
+    let bi: u32 = (cvSat(sqrtf(cvTone(b))) * 255.0 + 0.5) as u32
+    return ri | (gi << 8) | (bi << 16) | 4278190080
+}
+
+function cvShade(g: i32, sc: ptr<f32>, back: bool, pass: i32, py: f32) -> void {
+    let mut nx: f32 = sc[0]
+    let mut ny: f32 = sc[1]
+    let mut nz: f32 = sc[2]
+    let nl: f32 = sqrtf(nx * nx + ny * ny + nz * nz) + 1.0e-12
+    nx = nx / nl
+    ny = ny / nl
+    nz = nz / nl
+    let px: f32 = sc[12]
+    let pyv: f32 = sc[13]
+    let pz: f32 = sc[14]
+    let pl: f32 = sqrtf(px * px + pyv * pyv + pz * pz) + 1.0e-12
+    let vx: f32 = 0.0 - px / pl
+    let vy: f32 = 0.0 - pyv / pl
+    let vz: f32 = 0.0 - pz / pl
+    let mut ndv: f32 = nx * vx + ny * vy + nz * vz
+    if ndv < 0.0 {
+        nx = 0.0 - nx
+        ny = 0.0 - ny
+        nz = 0.0 - nz
+        ndv = 0.0 - ndv
+    }
+    if ndv < 0.03 {
+        ndv = 0.03
+    }
+    let ao: f32 = sc[6]
+    let ndl: f32 = cvMaxF(nx * cv_Lx + ny * cv_Ly + nz * cv_Lz, 0.0)
+    let hem: f32 = 0.5 + 0.5 * ny
+    let ambk: f32 = (0.35 + 0.65 * hem) * ao
+    let ar: f32 = cv_ambr * ambk
+    let ag: f32 = cv_ambg * ambk
+    let ab: f32 = cv_ambb * ambk
+    let sk: f32 = ndl * (0.55 + 0.45 * ao)
+    let ir: f32 = cv_sunr * sk + ar
+    let ig: f32 = cv_sung * sk + ag
+    let ib: f32 = cv_sunb * sk + ab
+    let rx: f32 = 2.0 * ndv * nx - vx
+    let ry: f32 = 2.0 * ndv * ny - vy
+    let rz: f32 = 2.0 * ndv * nz - vz
+    let env: ptr<f32> = &sc[24]
+    let one: f32 = 1.0 - ndv
+    let o2: f32 = one * one
+    let fr5: f32 = o2 * o2 * one
+    let hx0: f32 = cv_Lx + vx
+    let hy0: f32 = cv_Ly + vy
+    let hz0: f32 = cv_Lz + vz
+    let hl: f32 = sqrtf(hx0 * hx0 + hy0 * hy0 + hz0 * hz0) + 1.0e-12
+    let ndh: f32 = cvMaxF((nx * hx0 + ny * hy0 + nz * hz0) / hl, 0.0)
+    let mut qr: f32 = 0.0
+    let mut qg: f32 = 0.0
+    let mut qb: f32 = 0.0
+    let mut oa: f32 = 1.0
+    let cr: f32 = sc[7]
+    let cg: f32 = sc[8]
+    let cb: f32 = sc[9]
+    if g == CV_WHEEL_MARK {
+        qr = 0.95
+        qg = 0.62
+        qb = 0.055
+    } elif g == CV_BODY or g == CV_PAINT2 {
+        if back and cv_proc {
+            # the inside face of the body shell: dark cabin trim
+            qr = 0.02 * ir
+            qg = 0.02 * ig
+            qb = 0.022 * ib
+        } else {
+            let mut alr: f32 = cv_pr
+            let mut alg: f32 = cv_pg
+            let mut alb: f32 = cv_pb
+            let mut fl: f32 = cv_flake
+            let mut cc: f32 = cv_clear
+            if g == CV_PAINT2 {
+                alr = cr * cr
+                alg = cg * cg
+                alb = cb * cb
+                fl = 0.0
+                cc = 0.9
+            }
+            let mut fnx: f32 = nx
+            let mut fny: f32 = ny
+            let mut fnz: f32 = nz
+            let mut fsp: f32 = 0.0
+            if fl > 0.0 {
+                let fade: f32 = 1.0 - cvSmoothF(5.0, 12.0, sc[15])
+                if fade > 0.0 {
+                    let q: f32 = 330.0
+                    let h1: f32 = cvHashF(sc[3] * q, sc[4] * q, sc[5] * q)
+                    let h2: f32 = cvHashF(sc[3] * q + 17.0, sc[4] * q + 3.0, sc[5] * q + 11.0)
+                    let h3: f32 = cvHashF(sc[3] * q + 5.0, sc[4] * q + 29.0, sc[5] * q + 7.0)
+                    let amt: f32 = 0.30 * fl * fade
+                    fnx = nx + (h1 - 0.5) * amt
+                    fny = ny + (h2 - 0.5) * amt
+                    fnz = nz + (h3 - 0.5) * amt
+                    let fl2: f32 = sqrtf(fnx * fnx + fny * fny + fnz * fnz)
+                    fnx = fnx / fl2
+                    fny = fny / fl2
+                    fnz = fnz / fl2
+                    let fh: f32 = cvMaxF((fnx * hx0 + fny * hy0 + fnz * hz0) / hl, 0.0)
+                    fsp = cvPow2(fh, 6) * 0.9 * fl * fade
+                }
+            }
+            let fres: f32 = 0.04 + 0.96 * fr5
+            let dr: f32 = alr * (ir + 0.0)
+            let dg: f32 = alg * (ig + 0.0)
+            let db: f32 = alb * (ib + 0.0)
+            cvEnvRad(rx, ry, rz, 0.0, env)
+            let ek: f32 = fres * cc * (0.30 + 0.70 * ao)
+            let sp: f32 = cvPow2(ndh, 9) * 66.0 * fres * cc * ndl
+            qr = dr * (1.0 - fres * cc) + env[0] * ek + sp * cv_sunr + fsp * alr * cv_sunr * ndl
+            qg = dg * (1.0 - fres * cc) + env[1] * ek + sp * cv_sung + fsp * alg * cv_sung * ndl
+            qb = db * (1.0 - fres * cc) + env[2] * ek + sp * cv_sunb + fsp * alb * cv_sunb * ndl
+            if cc < 0.99 {
+                let bs: f32 = cvPow2(ndh, 5) * 0.5 * (1.0 - cc) * ndl
+                qr = qr + bs * cv_sunr
+                qg = qg + bs * cv_sung
+                qb = qb + bs * cv_sunb
+            }
+        }
+    } elif g == CV_GLASS {
+        let fres: f32 = 0.06 + 0.94 * fr5
+        cvEnvRad(rx, ry, rz, 0.0, env)
+        let ek: f32 = fres * (0.4 + 0.6 * ao)
+        let sp: f32 = cvPow2(ndh, 9) * 90.0 * fres * ndl
+        qr = env[0] * ek + sp * cv_sunr + 0.004
+        qg = env[1] * ek + sp * cv_sung + 0.005
+        qb = env[2] * ek + sp * cv_sunb + 0.006
+        oa = 0.50 * (1.0 - fres)
+    } elif g == CV_MIRRORGLASS {
+        cvEnvRad(rx, ry, rz, 0.05, env)
+        qr = env[0] * 0.75
+        qg = env[1] * 0.75
+        qb = env[2] * 0.78
+    } elif g == CV_TYRE {
+        let rr: f32 = sqrtf(sc[3] * sc[3] + sc[4] * sc[4])
+        let zz: f32 = sc[5]
+        let mut azz: f32 = zz
+        if azz < 0.0 {
+            azz = 0.0 - azz
+        }
+        let mut alb: f32 = cr * cr
+        let rim: f32 = cv_tyreR
+        let sw: f32 = cvSmoothF(rim - 0.045, rim - 0.075, rr)
+        let mut shin: f32 = 14.0
+        if rr > rim - 0.055 {
+            # tread: circumferential grooves
+            let gv: f32 = azz / 0.034
+            let gf: f32 = gv - floorf(gv)
+            if gf < 0.16 {
+                alb = alb * 0.45
+            }
+            alb = alb * 0.7
+        } else {
+            alb = alb * (1.0 + 1.1 * sw)
+            # sidewall lettering ring
+            if rr < rim - 0.075 and rr > rim - 0.105 {
+                let ang: f32 = sc[3] / (rr + 1.0e-6)
+                let ch: f32 = cvHashF(floorf(ang * 70.0), 3.0, 0.0)
+                if ch > 0.55 and rr > rim - 0.098 and rr < rim - 0.082 {
+                    alb = alb * 2.4
+                }
+            }
+        }
+        let ndh2: f32 = cvPow2(ndh, 4) * 0.06 * ndl
+        qr = alb * ir + ndh2 * cv_sunr + 0.02 * ir * fr5
+        qg = alb * ig + ndh2 * cv_sung + 0.02 * ig * fr5
+        qb = alb * ib + ndh2 * cv_sunb + 0.02 * ib * fr5
+    } elif g == CV_RIM or g == CV_METAL or g == CV_HUB or g == CV_UNDER {
+        let mut f0r: f32 = cr
+        let mut f0g: f32 = cg
+        let mut f0b: f32 = cb
+        let mut rough: f32 = 0.25
+        if g == CV_METAL or g == CV_HUB {
+            rough = 0.45
+        }
+        if g == CV_UNDER {
+            f0r = 0.03
+            f0g = 0.03
+            f0b = 0.03
+            rough = 0.9
+        }
+        if g == CV_RIM {
+            f0r = f0r * 0.62
+            f0g = f0g * 0.62
+            f0b = f0b * 0.62
+            rough = 0.38
+        }
+        if f0r < 0.05 {
+            f0r = 0.05
+        }
+        if f0g < 0.05 {
+            f0g = 0.05
+        }
+        if f0b < 0.05 {
+            f0b = 0.05
+        }
+        cvEnvRad(rx, ry, rz, rough, env)
+        let fk: f32 = 1.0
+        let rr2: f32 = f0r + (1.0 - f0r) * fr5
+        let rg2: f32 = f0g + (1.0 - f0g) * fr5
+        let rb2: f32 = f0b + (1.0 - f0b) * fr5
+        let spl: f32 = cvPow2(ndh, 6) * 0.8 * ndl * (1.0 - rough)
+        let shade: f32 = 0.35 + 0.65 * ao
+        qr = env[0] * rr2 * shade * fk + spl * cv_sunr * f0r + f0r * 0.12 * ir
+        qg = env[1] * rg2 * shade * fk + spl * cv_sung * f0g + f0g * 0.12 * ig
+        qb = env[2] * rb2 * shade * fk + spl * cv_sunb * f0b + f0b * 0.12 * ib
+        if g == CV_UNDER {
+            qr = 0.03 * ir
+            qg = 0.03 * ig
+            qb = 0.03 * ib
+        }
+    } elif g == CV_DISC {
+        let rr: f32 = sqrtf(sc[3] * sc[3] + sc[4] * sc[4])
+        let mut alb: f32 = cr * cr * 1.6
+        let st: f32 = rr / 0.004
+        let sf: f32 = st - floorf(st)
+        if sf < 0.3 {
+            alb = alb * 0.8
+        }
+        let temp: f32 = sc[10]
+        cvEnvRad(rx, ry, rz, 0.5, env)
+        let gl: f32 = cvSat(temp)
+        let g2: f32 = gl * gl
+        qr = alb * (ir * 0.7 + 0.1) + env[0] * 0.08 * (0.4 + 0.6 * ao) + gl * 1.5
+        qg = alb * (ig * 0.7 + 0.1) + env[1] * 0.08 * (0.4 + 0.6 * ao) + g2 * g2 * 0.45
+        qb = alb * (ib * 0.7 + 0.1) + env[2] * 0.08 * (0.4 + 0.6 * ao) + g2 * g2 * g2 * 0.04
+    } elif g == CV_CALIPER {
+        let alr: f32 = cr * cr
+        let alg: f32 = cg * cg
+        let alb2: f32 = cb * cb
+        let fres: f32 = 0.04 + 0.96 * fr5
+        cvEnvRad(rx, ry, rz, 0.0, env)
+        let ek: f32 = fres * (0.3 + 0.7 * ao)
+        let sp: f32 = cvPow2(ndh, 8) * 20.0 * fres * ndl
+        qr = alr * ir + env[0] * ek + sp * cv_sunr
+        qg = alg * ir + env[1] * ek + sp * cv_sung
+        qb = alb2 * ir + env[2] * ek + sp * cv_sunb
+    } elif g == CV_LAMP or g == CV_BRAKELAMP or g == CV_SIGNAL {
+        let fres: f32 = 0.05 + 0.95 * fr5
+        cvEnvRad(rx, ry, rz, 0.0, env)
+        let ek: f32 = fres * (0.4 + 0.6 * ao)
+        qr = env[0] * ek + 0.012
+        qg = env[1] * ek + 0.012
+        qb = env[2] * ek + 0.012
+        if g == CV_LAMP {
+            if cv_head > 0 {
+                let k: f32 = 3.0 + 1.5 * (cv_head - 1) as f32
+                qr = qr + 1.0 * k
+                qg = qg + 0.94 * k
+                qb = qb + 0.82 * k
+            }
+        }
+        if g == CV_BRAKELAMP {
+            qr = qr + 0.05
+            let mut k: f32 = 0.0
+            if cv_head > 0 {
+                k = 0.45
+            }
+            if cv_brake {
+                k = 3.2
+            }
+            qr = qr + 1.0 * k
+            qg = qg + 0.03 * k
+            qb = qb + 0.02 * k
+            if cv_rev and cr > 0.5 {
+                qr = qr + 1.4
+                qg = qg + 1.4
+                qb = qb + 1.4
+            }
+        }
+        if g == CV_SIGNAL {
+            qr = qr + 0.04
+            qg = qg + 0.015
+            let mut on: bool = cv_sigL
+            if sc[5] > 0.0 {
+                on = cv_sigR
+            }
+            if on {
+                qr = qr + 3.0
+                qg = qg + 1.3
+            }
+        }
+    } elif g == CV_TRIM or g == CV_SUSP {
+        let mut alr: f32 = cr * cr
+        let mut alg: f32 = cg * cg
+        let mut alb: f32 = cb * cb
+        if g == CV_SUSP {
+            alr = 0.12
+            alg = 0.12
+            alb = 0.13
+        }
+        if alr < 0.0006 {
+            alr = 0.0006
+        }
+        if alg < 0.0006 {
+            alg = 0.0006
+        }
+        if alb < 0.0006 {
+            alb = 0.0006
+        }
+        let fres: f32 = 0.04 + 0.96 * fr5
+        cvEnvRad(rx, ry, rz, 0.55, env)
+        let sp: f32 = cvPow2(ndh, 5) * 0.3 * ndl
+        qr = alr * ir + env[0] * fres * 0.5 * ao + sp * cv_sunr * 0.3
+        qg = alg * ig + env[1] * fres * 0.5 * ao + sp * cv_sung * 0.3
+        qb = alb * ib + env[2] * fres * 0.5 * ao + sp * cv_sunb * 0.3
+    } elif g == CV_INTERIOR {
+        let alr: f32 = cr * cr + 0.002
+        let alg: f32 = cg * cg + 0.002
+        let alb: f32 = cb * cb + 0.002
+        let k: f32 = 0.5
+        qr = alr * (ir * k * 0.55 + 0.01)
+        qg = alg * (ig * k * 0.55 + 0.01)
+        qb = alb * (ib * k * 0.55 + 0.01)
+        qr = qr + 0.0 * (1.0 + ao)
+    } elif g == CV_PLATE {
+        let mut alb: f32 = 0.7
+        let hx: f32 = floorf(sc[5] * 12.0)
+        let hy: f32 = floorf(sc[4] * 24.0)
+        let band: f32 = sc[4] * 24.0 - hy
+        if cvHashF(hx, hy, 1.0) > 0.45 and band > 0.1 and band < 0.9 {
+            alb = 0.05
+        }
+        qr = alb * ir
+        qg = alb * ig
+        qb = alb * ib * 0.92
+    } elif g == CV_BLUR {
+        qr = 0.30 * ir * sc[11]
+        qg = 0.30 * ig * sc[11]
+        qb = 0.32 * ib * sc[11]
+        oa = 1.0 - 0.62 * sc[11]
+    } else {
+        qr = 0.1 * ir
+        qg = 0.1 * ig
+        qb = 0.1 * ib
+    }
+    sc[16] = qr
+    sc[17] = qg
+    sc[18] = qb
+    sc[19] = oa
+}
+
+# Surface details of the generated body, drawn as masks on (u, v): the dark lower trim, headlamps, tail lamps,
+# the grille and the door shut lines. Modifies the linear colour in sc[16..18].
+function cvProcDetail(sc: ptr<f32>) -> void {
+    let u: f32 = sc[10]
+    let v: f32 = sc[11]
+    let len: f32 = cv_len
+    let mut r: f32 = sc[16]
+    let mut g: f32 = sc[17]
+    let mut b: f32 = sc[18]
+    let trim: f32 = 1.0 - cvSmoothF(0.40, 0.44, v)
+    r = r + (0.012 - r) * trim * 0.9
+    g = g + (0.012 - g) * trim * 0.9
+    b = b + (0.013 - b) * trim * 0.9
+    # headlamps and tail lamps wrap round the corners
+    let head: f32 = cvSmoothF(len - 0.46, len - 0.44, u) * cvSmoothF(0.50, 0.52, v) * (1.0 - cvSmoothF(0.66, 0.68, v))
+    let tail: f32 = (1.0 - cvSmoothF(0.40, 0.42, u)) * cvSmoothF(0.58, 0.60, v) * (1.0 - cvSmoothF(0.72, 0.74, v))
+    if head > 0.0 {
+        let on: f32 = cvMaxF(0.0, cvMinF(1.0, (cv_head as f32)))
+        r = r + (0.05 + 3.0 * on - r) * head
+        g = g + (0.05 + 2.8 * on - g) * head
+        b = b + (0.06 + 2.5 * on - b) * head
+    }
+    if tail > 0.0 {
+        let mut k: f32 = 0.05
+        if cv_head > 0 {
+            k = 0.4
+        }
+        if cv_brake {
+            k = 3.0
+        }
+        r = r + (0.08 + k - r) * tail
+        g = g + (0.004 + 0.03 * k - g) * tail
+        b = b + (0.004 + 0.02 * k - b) * tail
+    }
+    # grille
+    let gr: f32 = cvSmoothF(len - 0.16, len - 0.15, u) * cvSmoothF(0.38, 0.40, v) * (1.0 - cvSmoothF(0.50, 0.52, v))
+    if gr > 0.0 {
+        let st: f32 = v * 90.0
+        let sl: f32 = st - floorf(st)
+        let dk: f32 = 0.01 + 0.03 * cvSmoothF(0.4, 0.6, sl)
+        r = r + (dk - r) * gr
+        g = g + (dk - g) * gr
+        b = b + (dk - b) * gr
+    }
+    # door shut lines at the front edges of the side windows
+    let mut line: f32 = 0.0
+    for k in 0 to cv_nwin {
+        let o: i32 = k * 8
+        if cv_win[o + 1] < 0.8 {
+            let ul: f32 = 0.5 * (cv_win[o] + cv_win[o + 2 * 3 - 2 + 0] * 0.0 + cv_win[o])
+            let d: f32 = u - ul
+            let ad: f32 = d * d
+            if v > 0.40 and v < 0.74 and ad < 0.00004 {
+                line = 1.0 - ad / 0.00004
+            }
+        }
+    }
+    r = r * (1.0 - 0.7 * line)
+    g = g * (1.0 - 0.7 * line)
+    b = b * (1.0 - 0.7 * line)
+    sc[16] = r
+    sc[17] = g
+    sc[18] = b
+}
+
+# ---- screen space triangle loop -------------------------------------------------------------------------
+
+function cvDrawTri(t: i32, y0: i32, y1: i32, pass: i32, sc: ptr<f32>) -> void {
+    let rec: i32 = t * 4
+    let ia: i32 = cv_tri[rec]
+    let ib: i32 = cv_tri[rec + 1]
+    let ic: i32 = cv_tri[rec + 2]
+    let word: i32 = cv_tri[rec + 3]
+    let g: i32 = word & 255
+    let xa: f32 = cv_sc[ia * 4]
+    let ya: f32 = cv_sc[ia * 4 + 1]
+    let xb: f32 = cv_sc[ib * 4]
+    let yb: f32 = cv_sc[ib * 4 + 1]
+    let xc: f32 = cv_sc[ic * 4]
+    let yc: f32 = cv_sc[ic * 4 + 1]
+    let area: f32 = (xb - xa) * (yc - ya) - (yb - ya) * (xc - xa)
+    if area == 0.0 {
+        return
+    }
+    let back: bool = area > 0.0
+    let w: i32 = cv_w
+    let mnx: f32 = cvMinF(xa, cvMinF(xb, xc))
+    let mxx: f32 = cvMaxF(xa, cvMaxF(xb, xc))
+    let mny: f32 = cvMinF(ya, cvMinF(yb, yc))
+    let mxy: f32 = cvMaxF(ya, cvMaxF(yb, yc))
+    let mut xs: i32 = ceilf(mnx - 0.5) as i32
+    let mut xe: i32 = floorf(mxx - 0.5) as i32
+    let mut ys: i32 = ceilf(mny - 0.5) as i32
+    let mut ye: i32 = floorf(mxy - 0.5) as i32
+    if xs < 0 {
+        xs = 0
+    }
+    if xe > w - 1 {
+        xe = w - 1
+    }
+    if ys < y0 {
+        ys = y0
+    }
+    if ye > y1 - 1 {
+        ye = y1 - 1
+    }
+    if xs > xe or ys > ye {
+        return
+    }
+    let iza: f32 = cv_sc[ia * 4 + 2]
+    let izb: f32 = cv_sc[ib * 4 + 2]
+    let izc: f32 = cv_sc[ic * 4 + 2]
+    let inv: f32 = 1.0 / area
+    let depth: ptr<f32> = rr_depth_ptr()
+    let color: ptr<u32> = rr_color_ptr()
+    let fpx: f32 = cv_fpx
+    let fpy: f32 = cv_fpy
+    let cx0: f32 = (w as f32) * 0.5
+    let cy0: f32 = (cv_h as f32) * 0.5
+    let procBody: bool = cv_proc and g == CV_BODY
+    let winTri: bool = (word & 256) != 0
+    let va: ptr<f32> = cv_va
+    let oa: i32 = ia * ST
+    let ob: i32 = ib * ST
+    let oc: i32 = ic * ST
+    # Seed edge weights once per row, then step them across pixels. This avoids recomputing all three
+    # edge determinants for every sample while preserving the same coverage convention.
+    let mut py: i32 = ys
+    let de0dx: f32 = 0.0 - (yb - ya) * inv
+    let de1dx: f32 = 0.0 - (yc - yb) * inv
+    let de2dx: f32 = 0.0 - (ya - yc) * inv
+    let de0dy: f32 = (xb - xa) * inv
+    let de1dy: f32 = (xc - xb) * inv
+    let de2dy: f32 = (xa - xc) * inv
+    let sx0: f32 = (xs as f32) + 0.5
+    let sy0: f32 = (ys as f32) + 0.5
+    let mut e0row: f32 = ((xb - xa) * (sy0 - ya) - (yb - ya) * (sx0 - xa)) * inv
+    let mut e1row: f32 = ((xc - xb) * (sy0 - yb) - (yc - yb) * (sx0 - xb)) * inv
+    let mut e2row: f32 = ((xa - xc) * (sy0 - yc) - (ya - yc) * (sx0 - xc)) * inv
+    while py <= ye {
+        let yc0: f32 = (py as f32) + 0.5
+        let mut px: i32 = xs
+        let mut e0: f32 = e0row
+        let mut e1: f32 = e1row
+        let mut e2: f32 = e2row
+        while px <= xe {
+            let xc0: f32 = (px as f32) + 0.5
+            if e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0 {
+                let wa: f32 = e1
+                let wb: f32 = e2
+                let wc: f32 = e0
+                let iz: f32 = wa * iza + wb * izb + wc * izc
+                let di: i32 = py * w + px
+                let dep: f32 = depth[di]
+                let mut ok: bool = iz > dep
+                if pass == 0 {
+                    ok = iz >= dep
+                }
+                if pass == 3 and ok {
+                    if !(procBody and cvWindowCover(wa * va[oa + 10] * (1.0 / iz) + wb * va[ob + 10] * (1.0 / iz) + wc * va[oc + 10] * (1.0 / iz), wa * va[oa + 11] * (1.0 / iz) + wb * va[ob + 11] * (1.0 / iz) + wc * va[oc + 11] * (1.0 / iz)) > 0.5) {
+                        depth[di] = iz
+                    }
+                    ok = false
+                }
+                if ok {
+                    let z: f32 = 1.0 / iz
+                    let k: f32 = z
+                    sc[0] = (wa * va[oa] + wb * va[ob] + wc * va[oc]) * k
+                    sc[1] = (wa * va[oa + 1] + wb * va[ob + 1] + wc * va[oc + 1]) * k
+                    sc[2] = (wa * va[oa + 2] + wb * va[ob + 2] + wc * va[oc + 2]) * k
+                    sc[3] = (wa * va[oa + 3] + wb * va[ob + 3] + wc * va[oc + 3]) * k
+                    sc[4] = (wa * va[oa + 4] + wb * va[ob + 4] + wc * va[oc + 4]) * k
+                    sc[5] = (wa * va[oa + 5] + wb * va[ob + 5] + wc * va[oc + 5]) * k
+                    sc[6] = (wa * va[oa + 6] + wb * va[ob + 6] + wc * va[oc + 6]) * k
+                    sc[7] = (wa * va[oa + 7] + wb * va[ob + 7] + wc * va[oc + 7]) * k
+                    sc[8] = (wa * va[oa + 8] + wb * va[ob + 8] + wc * va[oc + 8]) * k
+                    sc[9] = (wa * va[oa + 9] + wb * va[ob + 9] + wc * va[oc + 9]) * k
+                    sc[10] = (wa * va[oa + 10] + wb * va[ob + 10] + wc * va[oc + 10]) * k
+                    sc[11] = (wa * va[oa + 11] + wb * va[ob + 11] + wc * va[oc + 11]) * k
+                    let sx: f32 = (xc0 - cx0) / fpx
+                    let sy: f32 = (cy0 - yc0) / fpy
+                    sc[12] = z * (cv_fx + sx * cv_rx + sy * cv_ux)
+                    sc[13] = z * (cv_fy + sx * cv_ry + sy * cv_uy)
+                    sc[14] = z * (cv_fz + sx * cv_rz + sy * cv_uz)
+                    sc[15] = z
+                    let mut skip: bool = false
+                    let mut wcov: f32 = 0.0
+                    if procBody {
+                        wcov = cvWindowCover(sc[10], sc[11])
+                    }
+                    if pass == 0 {
+                        if procBody and wcov > 0.5 {
+                            skip = true
+                        }
+                        if !skip {
+                            cvShade(g, sc, back, pass, yc0)
+                            if procBody and !back {
+                                cvProcDetail(sc)
+                            }
+                            color[di] = cvPackLin(sc[16], sc[17], sc[18])
+                            depth[di] = iz
+                        }
+                    } else {
+                        let mut gg: i32 = g
+                        let mut go: bool = true
+                        if procBody {
+                            if wcov > 0.5 {
+                                gg = CV_GLASS
+                            } else {
+                                go = false
+                            }
+                        }
+                        if gg == CV_BLUR and sc[11] < 0.03 {
+                            go = false
+                        }
+                        if go {
+                            cvShade(gg, sc, back, pass, yc0)
+                            let c0: u32 = color[di]
+                            let br: f32 = (((c0 & 255) as f32) / 255.0)
+                            let bg: f32 = ((((c0 >> 8) & 255) as f32) / 255.0)
+                            let bb: f32 = ((((c0 >> 16) & 255) as f32) / 255.0)
+                            let al: f32 = sc[19]
+                            let rr: f32 = br * br * al + sc[16]
+                            let gr: f32 = bg * bg * al + sc[17]
+                            let bl: f32 = bb * bb * al + sc[18]
+                            color[di] = cvPackLin(rr, gr, bl)
+                        }
+                    }
+                }
+            }
+            e0 = e0 + de0dx
+            e1 = e1 + de1dx
+            e2 = e2 + de2dx
+            px = px + 1
+        }
+        e0row = e0row + de0dy
+        e1row = e1row + de1dy
+        e2row = e2row + de2dy
+        py = py + 1
+    }
+}
+
+# Worker thread: bands by atomic counter, then three triangle lists per band.
+function cvOverlay(arg: ptr<i8>) -> void {
+    if !cv_active {
+        return
+    }
+    let id: i32 = (arg as ptr<i32>)[0]
+    let sc: ptr<f32> = &cv_scratch[id * 64]
+    while true {
+        let b: i32 = flow_atomic_fetch_add_i32(&cv_counter[0], 1, 5)
+        if b >= cv_nb {
+            break
+        }
+        let y0: i32 = b * BANDH
+        let mut y1: i32 = y0 + BANDH
+        if y1 > cv_h {
+            y1 = cv_h
+        }
+        let o0: i32 = cv_start[b]
+        let o1: i32 = cv_start[b + 1]
+        for q in o0 to o1 {
+            cvDrawTri(cv_list[q], y0, y1, 3, sc)
+        }
+        for q in o0 to o1 {
+            cvDrawTri(cv_list[q], y0, y1, 0, sc)
+        }
+        for pass in 1 to 3 {
+            let s0: i32 = cv_start[pass * (NBMAX + 1) + b]
+            let s1: i32 = cv_start[pass * (NBMAX + 1) + b + 1]
+            for q in s0 to s1 {
+                cvDrawTri(cv_list[q], y0, y1, pass, sc)
+            }
+        }
+    }
+    let d: i32 = flow_atomic_fetch_add_i32(&cv_done[0], 1, 5)
+}
+
+# ---- transform and binning -----------------------------------------------------------------------------
+
+# Appends a mesh with the transform world = t + m1 v (m0 for vertices that do not spin). tp0 and tp1 are
+# stored as the vertex parameters of wheel meshes (brake temperature and blur).
+function cvAddMesh(me: ptr<CvMesh>, m1: ptr<f64>, m0: ptr<f64>, tx: f64, ty: f64, tz: f64, camx: f64, camy: f64, camz: f64, tp0: f32, tp1: f32, wheel: bool, windowed: bool) -> void {
+    let base: i32 = cv_nv
+    if base + me.nv >= VCAP or cv_nt + me.nt >= TCAP {
+        return
+    }
+    let near: f32 = cv_env[10]
+    for i in 0 to me.nv {
+        let mut m: ptr<f64> = m1
+        if wheel and me.par[i * 2] < 0.5 {
+            m = m0
+        }
+        let x: f64 = me.pos[i * 3] as f64
+        let y: f64 = me.pos[i * 3 + 1] as f64
+        let z: f64 = me.pos[i * 3 + 2] as f64
+        let wx: f64 = tx + m[0] * x + m[1] * y + m[2] * z - camx
+        let wy: f64 = ty + m[3] * x + m[4] * y + m[5] * z - camy
+        let wz: f64 = tz + m[6] * x + m[7] * y + m[8] * z - camz
+        let dx: f32 = wx as f32
+        let dy: f32 = wy as f32
+        let dz: f32 = wz as f32
+        let xv: f32 = dx * cv_rx + dy * cv_ry + dz * cv_rz
+        let yv: f32 = dx * cv_ux + dy * cv_uy + dz * cv_uz
+        let zv: f32 = dx * cv_fx + dy * cv_fy + dz * cv_fz
+        let k: i32 = base + i
+        let sc: i32 = k * 4
+        if zv < near * 1.2 {
+            cv_sc[sc + 2] = 0.0
+            cv_sc[sc + 3] = 0.0
+            continue
+        }
+        let iz: f32 = 1.0 / zv
+        cv_sc[sc] = (cv_w as f32) * 0.5 + xv * iz * cv_fpx
+        cv_sc[sc + 1] = (cv_h as f32) * 0.5 - yv * iz * cv_fpy
+        cv_sc[sc + 2] = iz
+        cv_sc[sc + 3] = 1.0
+        let nx: f32 = me.nrm[i * 3]
+        let ny: f32 = me.nrm[i * 3 + 1]
+        let nz: f32 = me.nrm[i * 3 + 2]
+        let o: i32 = k * ST
+        cv_va[o] = ((m[0] as f32) * nx + (m[1] as f32) * ny + (m[2] as f32) * nz) * iz
+        cv_va[o + 1] = ((m[3] as f32) * nx + (m[4] as f32) * ny + (m[5] as f32) * nz) * iz
+        cv_va[o + 2] = ((m[6] as f32) * nx + (m[7] as f32) * ny + (m[8] as f32) * nz) * iz
+        cv_va[o + 3] = (x as f32) * iz
+        cv_va[o + 4] = (y as f32) * iz
+        cv_va[o + 5] = (z as f32) * iz
+        cv_va[o + 6] = me.ao[i] * iz
+        cv_va[o + 7] = me.col[i * 3] * iz
+        cv_va[o + 8] = me.col[i * 3 + 1] * iz
+        cv_va[o + 9] = me.col[i * 3 + 2] * iz
+        if wheel {
+            cv_va[o + 10] = tp0 * iz
+            cv_va[o + 11] = tp1 * iz
+        } else {
+            cv_va[o + 10] = me.par[i * 2] * iz
+            cv_va[o + 11] = me.par[i * 2 + 1] * iz
+        }
+    }
+    for t in 0 to me.nt {
+        let a: i32 = base + me.idx[t * 3]
+        let b: i32 = base + me.idx[t * 3 + 1]
+        let c: i32 = base + me.idx[t * 3 + 2]
+        if cv_sc[a * 4 + 3] == 0.0 or cv_sc[b * 4 + 3] == 0.0 or cv_sc[c * 4 + 3] == 0.0 {
+            continue
+        }
+        let n: i32 = cv_nt
+        cv_tri[n * 4] = a
+        cv_tri[n * 4 + 1] = b
+        cv_tri[n * 4 + 2] = c
+        let mut word: i32 = me.tmat[t]
+        if windowed and word == CV_BODY {
+            if me.par[me.idx[t * 3] * 2 + 1] > 0.69 or me.par[me.idx[t * 3 + 1] * 2 + 1] > 0.69 or me.par[me.idx[t * 3 + 2] * 2 + 1] > 0.69 {
+                word = word | 256
+            }
+        }
+        cv_tri[n * 4 + 3] = word
+        cv_nt = n + 1
+    }
+    cv_nv = base + me.nv
+}
+
+# Groups whose back faces are never wanted: closed shells seen from outside.
+function cvCullBack(g: i32) -> bool {
+    return g == CV_BODY or g == CV_PAINT2 or g == CV_TYRE or g == CV_RIM or g == CV_HUB or g == CV_DISC or g == CV_CALIPER or g == CV_LAMP or g == CV_BRAKELAMP or g == CV_SIGNAL or g == CV_WHEEL_MARK or g == CV_MIRRORGLASS
+}
+
+# Bins the queued triangles into the three pass lists, band by band. A first sweep finds each triangle's
+# bands and lists and counts them; a second sweep writes the lists.
+function cvBin() -> i32 {
+    let nb: i32 = (cv_h + BANDH - 1) / BANDH
+    cv_nb = nb
+    let stride: i32 = NBMAX + 1
+    for i in 0 to 3 * stride {
+        cv_cnt[i] = 0
+    }
+    for t in 0 to cv_nt {
+        let rec: i32 = t * 4
+        let word: i32 = cv_tri[rec + 3]
+        let g: i32 = word & 255
+        let ya: f32 = cv_sc[cv_tri[rec] * 4 + 1]
+        let yb: f32 = cv_sc[cv_tri[rec + 1] * 4 + 1]
+        let yc: f32 = cv_sc[cv_tri[rec + 2] * 4 + 1]
+        let xa: f32 = cv_sc[cv_tri[rec] * 4]
+        let xb: f32 = cv_sc[cv_tri[rec + 1] * 4]
+        let xc: f32 = cv_sc[cv_tri[rec + 2] * 4]
+        let area: f32 = (xb - xa) * (yc - ya) - (yb - ya) * (xc - xa)
+        cv_tmp[t * 3] = 0
+        if area == 0.0 {
+            continue
+        }
+        let back: bool = area > 0.0
+        let mny: f32 = cvMinF(ya, cvMinF(yb, yc))
+        let mxy: f32 = cvMaxF(ya, cvMaxF(yb, yc))
+        let mnx: f32 = cvMinF(xa, cvMinF(xb, xc))
+        let mxx: f32 = cvMaxF(xa, cvMaxF(xb, xc))
+        if mxy < 0.0 or mny > (cv_h as f32) or mxx < 0.0 or mnx > (cv_w as f32) {
+            continue
+        }
+        let mut b0: i32 = (floorf(mny) as i32) / BANDH
+        let mut b1: i32 = (floorf(mxy) as i32) / BANDH
+        if b0 < 0 {
+            b0 = 0
+        }
+        if b1 > nb - 1 {
+            b1 = nb - 1
+        }
+        let mut lists: i32 = 0
+        let glass: bool = g == CV_GLASS or g == CV_BLUR
+        let win: bool = (word & 256) != 0
+        if glass {
+            if back {
+                lists = 2
+            } else {
+                lists = 4
+            }
+        } else {
+            if back and cvCullBack(g) and !(win and cv_proc) {
+                lists = 0
+            } else {
+                lists = 1
+            }
+            if win {
+                if back {
+                    lists = lists | 2
+                } else {
+                    lists = lists | 4
+                }
+            }
+        }
+        cv_tmp[t * 3] = lists
+        cv_tmp[t * 3 + 1] = b0
+        cv_tmp[t * 3 + 2] = b1
+        for p in 0 to 3 {
+            if ((lists >> p) & 1) == 0 {
+                continue
+            }
+            for b in b0 to b1 + 1 {
+                cv_cnt[p * stride + b] = cv_cnt[p * stride + b] + 1
+            }
+        }
+    }
+    let mut acc: i32 = 0
+    for p in 0 to 3 {
+        for b in 0 to nb {
+            cv_start[p * stride + b] = acc
+            acc = acc + cv_cnt[p * stride + b]
+            cv_cnt[p * stride + b] = 0
+        }
+        cv_start[p * stride + nb] = acc
+    }
+    if acc > cv_listCap {
+        return 0
+    }
+    for t in 0 to cv_nt {
+        let lists: i32 = cv_tmp[t * 3]
+        if lists == 0 {
+            continue
+        }
+        let b0: i32 = cv_tmp[t * 3 + 1]
+        let b1: i32 = cv_tmp[t * 3 + 2]
+        for p in 0 to 3 {
+            if ((lists >> p) & 1) == 0 {
+                continue
+            }
+            for b in b0 to b1 + 1 {
+                let at: i32 = cv_start[p * stride + b] + cv_cnt[p * stride + b]
+                cv_list[at] = t
+                cv_cnt[p * stride + b] = cv_cnt[p * stride + b] + 1
+            }
+        }
+    }
+    return cv_nt
+}
+
+function cvLodFor(m: ptr<CvModel>, dist: f64) -> i32 {
+    if cv_forceLod >= 0 {
+        return cv_forceLod
+    }
+    let px: f64 = (cv_fpx as f64) * m.spec.length / dist
+    if px > 700.0 {
+        return 0
+    }
+    # LOD 1 and 2 silhouettes differ by under two percent. Prefer the cheaper wheel and body meshes
+    # once the car projects below 400 internal pixels, which includes the 720 x 450 adaptive tier.
+    if px > 400.0 {
+        return 1
+    }
+    return 2
+}
+
+function cvMat(r: Mat3d, out: ptr<f64>) -> void {
+    out[0] = r.a
+    out[1] = r.b
+    out[2] = r.c
+    out[3] = r.d
+    out[4] = r.e
+    out[5] = r.f
+    out[6] = r.g
+    out[7] = r.h
+    out[8] = r.i
+}
+
+function cvRz(a: f64) -> Mat3d {
+    return Mat3d { a: cos(a), b: -sin(a), c: 0.0, d: sin(a), e: cos(a), f: 0.0, g: 0.0, h: 0.0, i: 1.0 }
+}
+
+function cvFlip() -> Mat3d {
+    return Mat3d { a: -1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0, g: 0.0, h: 0.0, i: -1.0 }
+}
+
+function cvWheelDraw(m: ptr<CvModel>, lod: i32, c: HvCorner, left: bool, rb: Mat3d, pos: Vec3d, camx: f64, camy: f64, camz: f64) -> void {
+    let ru: Mat3d = mmul(rb, c.pose.rot)
+    let hub: Vec3d = vadd(pos, mvec(rb, c.pose.wc))
+    let mut m0: Mat3d = ru
+    if left {
+        m0 = mmul(ru, cvFlip())
+    }
+    let mut m1: Mat3d = mmul(ru, cvRz(c.spinAngle))
+    if left {
+        m1 = mmul(m1, cvFlip())
+    }
+    let a1: ptr<f64> = &cv_mat[9]
+    let a0: ptr<f64> = &cv_mat[18]
+    cvMat(m1, a1)
+    cvMat(m0, a0)
+    let mut temp: f64 = (c.brake.temperature - 330.0) / 480.0
+    if temp < 0.0 {
+        temp = 0.0
+    }
+    let mut spin: f64 = c.spin
+    if spin < 0.0 {
+        spin = 0.0 - spin
+    }
+    let blur: f64 = cvSmooth(45.0, 120.0, spin)
+    let mut me: ptr<CvMesh> = m.wheel0
+    if lod == 1 {
+        me = m.wheel1
+    }
+    if lod >= 2 {
+        me = m.wheel2
+    }
+    cvAddMesh(me, a1, a0, hub.x, hub.y, hub.z, camx, camy, camz, temp as f32, blur as f32, true, false)
+}
+
+# Queues the car for this frame. Call after wscBegin (or after rr_set_camera) and before wscFinish (or
+# rr_render). model is a CvModel, s the vehicle state, v the camera position in the world, l the lamp states
+# and p the paint. Returns the number of triangles queued. The pass draws inside rr_render, so nothing else
+# has to be called.
+export function cvDrawCar(m: ptr<CvModel>, s: HvState, v: CvView, l: CvLights, p: CvPaint) -> i32 {
+    cvInit()
+    rr_env(cv_env)
+    cv_w = cv_env[14] as i32
+    cv_h = cv_env[15] as i32
+    cv_rx = cv_env[1]
+    cv_ry = cv_env[2]
+    cv_rz = cv_env[3]
+    cv_ux = cv_env[4]
+    cv_uy = cv_env[5]
+    cv_uz = cv_env[6]
+    cv_fx = cv_env[7]
+    cv_fy = cv_env[8]
+    cv_fz = cv_env[9]
+    cv_fpx = cv_env[12]
+    cv_fpy = cv_env[13]
+    cv_Lx = cv_env[16]
+    cv_Ly = cv_env[17]
+    cv_Lz = cv_env[18]
+    cv_sunr = cv_env[19]
+    cv_sung = cv_env[20]
+    cv_sunb = cv_env[21]
+    cv_ambr = cv_env[22]
+    cv_ambg = cv_env[23]
+    cv_ambb = cv_env[24]
+    cv_zr = cv_env[25]
+    cv_zg = cv_env[26]
+    cv_zb = cv_env[27]
+    cv_hr = cv_env[28]
+    cv_hg = cv_env[29]
+    cv_hb = cv_env[30]
+    cv_glow = cv_env[31]
+    cv_fogk = cv_env[32]
+    cv_pr = (p.r * p.r) as f32
+    cv_pg = (p.g * p.g) as f32
+    cv_pb = (p.b * p.b) as f32
+    cv_flake = p.flake as f32
+    cv_clear = p.clear as f32
+    cv_head = l.head
+    cv_brake = l.brake
+    cv_rev = l.reverse
+    let phase: bool = (l.blink - ((l.blink as i64) as f64)) < 0.5
+    cv_sigL = l.left and phase
+    cv_sigR = l.right and phase
+    cv_tyreR = m.spec.tyreR as f32
+    cv_proc = !m.imported
+    cv_len = m.spec.length as f32
+    cv_nwin = m.nwin
+    for i in 0 to m.nwin * 8 {
+        cv_win[i] = m.win[i] as f32
+    }
+    cv_nv = 0
+    cv_nt = 0
+    let tt0: f64 = rr_now_ms()
+    let rb: Mat3d = mfromq(s.orientation)
+    let dx: f64 = s.position.x - v.camX
+    let dy: f64 = s.position.y - v.camY
+    let dz: f64 = s.position.z - v.camZ
+    let dist: f64 = sqrt(dx * dx + dy * dy + dz * dz) + 0.01
+    let lod: i32 = cvLodFor(m, dist)
+    cv_lastLod = lod
+    let rbp: ptr<f64> = &cv_mat[0]
+    cvMat(rb, rbp)
+    let mut body: ptr<CvMesh> = m.body0
+    if lod == 1 {
+        body = m.body1
+    }
+    if lod >= 2 {
+        body = m.body2
+    }
+    cvAddMesh(body, rbp, rbp, s.position.x, s.position.y, s.position.z, v.camX, v.camY, v.camZ, 0.0, 0.0, false, cv_proc)
+    cvWheelDraw(m, lod, s.c0, true, rb, s.position, v.camX, v.camY, v.camZ)
+    cvWheelDraw(m, lod, s.c1, false, rb, s.position, v.camX, v.camY, v.camZ)
+    cvWheelDraw(m, lod, s.c2, true, rb, s.position, v.camX, v.camY, v.camZ)
+    cvWheelDraw(m, lod, s.c3, false, rb, s.position, v.camX, v.camY, v.camZ)
+    if lod == 0 and m.susp != null {
+        cvSuspBuild(m, s, cv_susMesh)
+        cvAddMesh(cv_susMesh, rbp, rbp, s.position.x, s.position.y, s.position.z, v.camX, v.camY, v.camZ, 0.0, 0.0, false, false)
+    }
+    let tt1: f64 = rr_now_ms()
+    let n: i32 = cvBin()
+    let tt2: f64 = rr_now_ms()
+    cv_counter[0] = 0
+    cv_done[0] = 0
+    cv_active = true
+    cv_lastTris = cv_nt
+    let mut daylight: f64 = (cv_Ly as f64) * 3.0
+    if daylight > 1.0 {
+        daylight = 1.0
+    }
+    if daylight < 0.0 {
+        daylight = 0.0
+    }
+    cvShadowQueue(m, s, v.camX, v.camZ, cv_Lx as f64, cv_Ly as f64, cv_Lz as f64, 0.35 + 0.65 * daylight)
+    cv_ms[0] = tt1 - tt0
+    cv_ms[1] = tt2 - tt1
+    cv_ms[2] = rr_now_ms() - tt2
+    return cv_nt
+}

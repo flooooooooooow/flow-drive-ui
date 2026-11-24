@@ -1,0 +1,252 @@
+# Unit tests of the 2D drawing layer against analytic coverage values.
+#   flow run tests/hud/hud_test_draw.flow
+
+import hud.draw { HudDisplay, hdNew, hdColor, hdLine, hdArc, hdCircle, hdPoly, hdRect, hdRectAA, hdRRect, hdGradient, hdClip, hdClipReset, hdOpacity, hdBrightness, hdClear, hdFillRectPx, hdLayoutScale, hdOrigin, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish, hdtBuffer, hdtGuardsIntact, hdtSum, hdtPixel, hdtClear }
+
+const W: i32 = 80
+const H: i32 = 64
+
+function fresh(p: ptr<u8>, scale: f64) -> ptr<HudDisplay> {
+    hdtClear(p, W, H)
+    let d: ptr<HudDisplay> = hdNew(p, W, H, scale)
+    hdColor(d, 0xFFFFFF, 1.0)
+    return d
+}
+
+function testLines(p: ptr<u8>) -> void {
+    # horizontal line centred on a pixel row: that row is full, its neighbours are empty
+    let d: ptr<HudDisplay> = fresh(p, 1.0)
+    hdLine(d, 5.0, 10.5, 25.0, 10.5, 1.0, HD_CAP_BUTT)
+    hdtCheck(hdtPixel(p, W, 5, 10) == 255, "hline first pixel full")
+    hdtCheck(hdtPixel(p, W, 24, 10) == 255, "hline last pixel full")
+    hdtCheck(hdtPixel(p, W, 4, 10) == 0, "hline before start empty")
+    hdtCheck(hdtPixel(p, W, 25, 10) == 0, "hline after end empty")
+    hdtCheck(hdtPixel(p, W, 12, 9) == 0 and hdtPixel(p, W, 12, 11) == 0, "hline neighbours empty")
+    # a quarter pixel off centre splits the coverage 0.75 / 0.25
+    d = fresh(p, 1.0)
+    hdLine(d, 5.0, 10.25, 25.0, 10.25, 1.0, HD_CAP_BUTT)
+    hdtNear(hdtPixel(p, W, 12, 9) as f64, 0.25 * 255.0, 1.0, "hline y=10.25 row 9")
+    hdtNear(hdtPixel(p, W, 12, 10) as f64, 0.75 * 255.0, 1.0, "hline y=10.25 row 10")
+    # a half pixel end splits the end pixel
+    d = fresh(p, 1.0)
+    hdLine(d, 5.5, 20.5, 15.5, 20.5, 1.0, HD_CAP_BUTT)
+    hdtNear(hdtPixel(p, W, 5, 20) as f64, 127.5, 1.0, "hline end pixel half")
+    hdtNear(hdtPixel(p, W, 15, 20) as f64, 127.5, 1.0, "hline far end pixel half")
+    # vertical line of width 2.5
+    d = fresh(p, 1.0)
+    hdLine(d, 30.0, 4.0, 30.0, 24.0, 2.5, HD_CAP_BUTT)
+    hdtNear(hdtPixel(p, W, 28, 10) as f64, 0.25 * 255.0, 1.0, "vline outer left")
+    hdtNear(hdtPixel(p, W, 29, 10) as f64, 255.0, 0.5, "vline inner left")
+    hdtNear(hdtPixel(p, W, 30, 10) as f64, 255.0, 0.5, "vline inner right")
+    hdtNear(hdtPixel(p, W, 31, 10) as f64, 0.25 * 255.0, 1.0, "vline outer right")
+    hdtCheck(hdtPixel(p, W, 27, 10) == 0 and hdtPixel(p, W, 32, 10) == 0, "vline outside empty")
+    # total coverage of a 45 degree butt line is its area, within the distance-field error
+    d = fresh(p, 1.0)
+    hdLine(d, 10.0, 10.0, 50.0, 50.0, 2.0, HD_CAP_BUTT)
+    let len: f64 = 40.0 * 1.4142135623730951
+    hdtNear(hdtSum(p, W, H), len * 2.0, 0.05, "diagonal line area is exact")
+    # a round-capped line adds the two half discs
+    d = fresh(p, 1.0)
+    hdLine(d, 20.0, 20.0, 60.0, 30.0, 4.0, HD_CAP_ROUND)
+    let l2: f64 = sqrt(40.0 * 40.0 + 10.0 * 10.0)
+    hdtNear(hdtSum(p, W, H), l2 * 4.0 + 3.141592653589793 * 4.0, 2.0, "round cap line area")
+    # at scale 2 a 1 point line is 2 device pixels wide
+    d = fresh(p, 2.0)
+    hdLine(d, 5.0, 10.0, 25.0, 10.0, 1.0, HD_CAP_BUTT)
+    hdtNear(hdtPixel(p, W, 20, 19) as f64, 255.0, 0.5, "scale 2 line row above centre")
+    hdtNear(hdtPixel(p, W, 20, 20) as f64, 255.0, 0.5, "scale 2 line row below centre")
+    hdtCheck(hdtPixel(p, W, 20, 18) == 0 and hdtPixel(p, W, 20, 21) == 0, "scale 2 line is 2 px")
+    hdtNear(hdtSum(p, W, H), 20.0 * 2.0 * 2.0, 0.5, "scale 2 line area")
+}
+
+function testRects(p: ptr<u8>) -> void {
+    let d: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRectAA(d, 10.25, 5.5, 10.5, 2.5)
+    hdtNear(hdtPixel(p, W, 10, 5) as f64, 0.75 * 0.5 * 255.0, 1.0, "rect corner pixel")
+    hdtNear(hdtPixel(p, W, 12, 5) as f64, 0.5 * 255.0, 1.0, "rect top edge pixel")
+    hdtNear(hdtPixel(p, W, 12, 6) as f64, 255.0, 0.5, "rect interior pixel")
+    hdtNear(hdtPixel(p, W, 20, 6) as f64, 0.75 * 255.0, 1.0, "rect right edge pixel")
+    hdtNear(hdtSum(p, W, H), 10.5 * 2.5, 0.05, "rect area")
+    # snapped rect: exactly whole pixels
+    let d2: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRect(d2, 10.4, 5.4, 10.0, 3.0)
+    hdtNear(hdtSum(p, W, H), 30.0, 0.001, "snapped rect area")
+    hdtCheck(hdtPixel(p, W, 10, 5) == 255 and hdtPixel(p, W, 9, 5) == 0, "snapped rect crisp left edge")
+    # rounded rect area: w*h - (4 - pi) r^2
+    let d3: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRRect(d3, 10.0, 10.0, 40.0, 20.0, 6.0, 0.0)
+    hdtNear(hdtSum(p, W, H), 800.0 - (4.0 - 3.141592653589793) * 36.0, 1.0, "rounded rect area")
+    hdtCheck(hdtPixel(p, W, 30, 20) == 255, "rounded rect interior")
+    hdtCheck(hdtPixel(p, W, 10, 10) == 0, "rounded rect corner empty")
+    # a stroke of width 3 centred on the edge: outer box 43 x 23 with corner radius 7.5 minus the
+    # inner box 37 x 17 with corner radius 4.5
+    let d4: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRRect(d4, 10.0, 10.0, 40.0, 20.0, 6.0, 3.0)
+    let pi: f64 = 3.141592653589793
+    let outer: f64 = 43.0 * 23.0 - (4.0 - pi) * 7.5 * 7.5
+    let inner: f64 = 37.0 * 17.0 - (4.0 - pi) * 4.5 * 4.5
+    hdtNear(hdtSum(p, W, H), outer - inner, 1.2, "rounded rect stroke area")
+    hdtCheck(hdtPixel(p, W, 30, 20) == 0, "stroke leaves the inside empty")
+    hdtCheck(hdtPixel(p, W, 10, 20) == 255 and hdtPixel(p, W, 30, 10) == 255, "stroke is solid on the edge")
+    # a fill and a per pixel reference agree: fill a rect that is a rounded rect with radius 0
+    let d5: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRRect(d5, 10.5, 10.25, 30.5, 12.5, 0.0, 0.0)
+    hdtNear(hdtSum(p, W, H), 30.5 * 12.5, 0.05, "rrect with radius 0 is an exact rect")
+}
+
+function testRound(p: ptr<u8>) -> void {
+    let d: ptr<HudDisplay> = fresh(p, 1.0)
+    hdCircle(d, 32.3, 31.7, 20.0)
+    hdtNear(hdtSum(p, W, H), 3.141592653589793 * 400.0, 3.141592653589793 * 400.0 * 0.003, "circle area")
+    let d2: ptr<HudDisplay> = fresh(p, 1.0)
+    hdArc(d2, 40.0, 32.0, 24.0, 0.0, 1.5707963267948966, 6.0, HD_CAP_BUTT)
+    hdtNear(hdtSum(p, W, H), 1.5707963267948966 * 24.0 * 6.0, 1.5707963267948966 * 24.0 * 6.0 * 0.01, "quarter arc area")
+    # the arc starts at angle 0: the point (40 + 24, 32 + 1) is inside, (40 + 24, 32 - 2) is outside
+    hdtCheck(hdtPixel(p, W, 63, 33) > 250, "arc start edge inside")
+    hdtCheck(hdtPixel(p, W, 63, 29) == 0, "arc before start empty")
+    let d3: ptr<HudDisplay> = fresh(p, 1.0)
+    hdArc(d3, 40.0, 32.0, 24.0, 0.7, 5.5, 5.0, HD_CAP_BUTT)
+    hdtNear(hdtSum(p, W, H), (5.5 - 0.7) * 24.0 * 5.0, (5.5 - 0.7) * 24.0 * 5.0 * 0.01, "large arc area")
+    let d4: ptr<HudDisplay> = fresh(p, 1.0)
+    hdArc(d4, 40.0, 32.0, 20.0, 0.0, 6.4, 4.0, HD_CAP_BUTT)
+    hdtNear(hdtSum(p, W, H), 2.0 * 3.141592653589793 * 20.0 * 4.0, 2.0 * 3.141592653589793 * 80.0 * 0.005, "full ring area")
+    # scale invariance: the same shape at scale 2 has 4 times the area
+    let d5: ptr<HudDisplay> = fresh(p, 2.0)
+    hdCircle(d5, 10.0, 10.0, 8.0)
+    hdtNear(hdtSum(p, W, H), 3.141592653589793 * 64.0 * 4.0, 3.141592653589793 * 256.0 * 0.004, "circle at scale 2")
+}
+
+function testPoly(p: ptr<u8>) -> void {
+    let d: ptr<HudDisplay> = fresh(p, 1.0)
+    let t: array<f64, 6> = [10.0, 10.0, 40.0, 15.0, 20.0, 45.0]
+    let tp: ptr<f64> = t
+    hdPoly(d, tp, 3)
+    # area = 0.5 |x1 (y2 - y3) + x2 (y3 - y1) + x3 (y1 - y2)|
+    let area: f64 = 0.5 * (10.0 * (15.0 - 45.0) + 40.0 * (45.0 - 10.0) + 20.0 * (10.0 - 15.0))
+    hdtNear(hdtSum(p, W, H), area, 0.05, "triangle area is exact")
+    # an L shape (concave): 30 x 30 square minus a 15 x 15 corner
+    let d2: ptr<HudDisplay> = fresh(p, 1.0)
+    let l: array<f64, 12> = [10.0, 10.0, 40.0, 10.0, 40.0, 25.0, 25.0, 25.0, 25.0, 40.0, 10.0, 40.0]
+    let lp: ptr<f64> = l
+    hdPoly(d2, lp, 6)
+    hdtNear(hdtSum(p, W, H), 900.0 - 225.0, 0.05, "concave polygon area")
+    hdtCheck(hdtPixel(p, W, 35, 35) == 0, "concave notch empty")
+    # a polygon half outside the framebuffer: only the inside part is covered
+    let d3: ptr<HudDisplay> = fresh(p, 1.0)
+    let r: array<f64, 8> = [-20.0, 10.0, 20.0, 10.0, 20.0, 30.25, -20.0, 30.25]
+    let rp: ptr<f64> = r
+    hdPoly(d3, rp, 4)
+    hdtNear(hdtSum(p, W, H), 20.0 * 20.25, 0.05, "polygon clipped on the left")
+    let d4: ptr<HudDisplay> = fresh(p, 1.0)
+    let r2: array<f64, 8> = [60.0, -5.5, 100.0, -5.5, 100.0, 20.0, 60.0, 20.0]
+    let rp2: ptr<f64> = r2
+    hdPoly(d4, rp2, 4)
+    hdtNear(hdtSum(p, W, H), 20.0 * 20.0, 0.05, "polygon clipped right and top")
+}
+
+function testBlend(p: ptr<u8>) -> void {
+    hdtClear(p, W, H)
+    let d: ptr<HudDisplay> = hdNew(p, W, H, 1.0)
+    # background blue, half transparent red on top gives (128, 0, 128)
+    for i in 0 to W * H step 1 {
+        p[3 * i + 2] = 255
+    }
+    hdColor(d, 0xFF0000, 0.5)
+    hdRect(d, 10.0, 10.0, 5.0, 5.0)
+    hdtNear(p[3 * (12 * W + 12)] as f64, 128.0, 1.0, "alpha blend red channel")
+    hdtNear(p[3 * (12 * W + 12) + 2] as f64, 127.0, 1.0, "alpha blend blue channel")
+    hdtCheck(p[3 * (12 * W + 30)] == 0, "outside the rect untouched")
+    # global opacity multiplies the paint alpha
+    hdColor(d, 0x00FF00, 1.0)
+    hdOpacity(d, 0.25)
+    hdRect(d, 40.0, 10.0, 5.0, 5.0)
+    hdtNear(p[3 * (12 * W + 42) + 1] as f64, 64.0, 1.0, "opacity green channel")
+    hdOpacity(d, 1.0)
+    # brightness scales the colour
+    hdBrightness(d, 0.5)
+    hdColor(d, 0xFFFFFF, 1.0)
+    hdRect(d, 40.0, 30.0, 5.0, 5.0)
+    hdtNear(p[3 * (32 * W + 42)] as f64, 128.0, 1.0, "brightness white")
+    hdBrightness(d, 1.0)
+    # a horizontal gradient from black to white across x 0..80
+    let d2: ptr<HudDisplay> = fresh(p, 1.0)
+    hdGradient(d2, 0.0, 0.0, 80.0, 0.0, 0x000000, 1.0, 0xFFFFFF, 1.0)
+    hdRect(d2, 0.0, 40.0, 80.0, 10.0)
+    hdtNear(hdtPixel(p, W, 40, 45) as f64, 128.0, 2.0, "gradient midpoint")
+    hdtNear(hdtPixel(p, W, 10, 45) as f64, 10.0 * 255.0 / 80.0 + 1.6, 2.0, "gradient at x=10")
+    hdtCheck(hdtPixel(p, W, 0, 45) < 4 and hdtPixel(p, W, 79, 45) > 251, "gradient ends")
+    # a gradient alpha: white from alpha 0 to 1 over black
+    let d3: ptr<HudDisplay> = fresh(p, 1.0)
+    hdGradient(d3, 0.0, 0.0, 0.0, 64.0, 0xFFFFFF, 0.0, 0xFFFFFF, 1.0)
+    hdRect(d3, 0.0, 0.0, 80.0, 64.0)
+    hdtNear(hdtPixel(p, W, 5, 32) as f64, 128.0, 2.0, "gradient alpha midpoint")
+}
+
+function testEdges(p: ptr<u8>) -> void {
+    # A fill that reaches past every side touches exactly the framebuffer: no pixel outside, none missed.
+    let d: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRect(d, -10.0, -10.0, 200.0, 200.0)
+    hdtCheck(hdtGuardsIntact(p, W, H), "full rect leaves the guards alone")
+    hdtNear(hdtSum(p, W, H), (W * H) as f64, 0.001, "full rect covers every pixel")
+    hdtCheck(hdtPixel(p, W, W - 1, H - 1) == 255 and hdtPixel(p, W, 0, 0) == 255, "corners covered")
+    # a shape that straddles an edge writes the edge pixel and nothing past it
+    let d2: ptr<HudDisplay> = fresh(p, 1.0)
+    hdLine(d2, -20.0, 5.5, 100.0, 5.5, 1.0, HD_CAP_BUTT)
+    hdtNear(hdtSum(p, W, H), 80.0, 0.001, "line across the width")
+    hdtCheck(hdtGuardsIntact(p, W, H), "line across leaves the guards alone")
+    let d3: ptr<HudDisplay> = fresh(p, 1.0)
+    hdLine(d3, -20.0, -20.0, 100.0, 90.0, 3.0, HD_CAP_ROUND)
+    hdtCheck(hdtGuardsIntact(p, W, H), "diagonal across leaves the guards alone")
+    let d4: ptr<HudDisplay> = fresh(p, 1.0)
+    hdCircle(d4, 0.0, 0.0, 30.0)
+    hdArc(d4, W as f64, H as f64, 30.0, 0.0, 6.3, 5.0, HD_CAP_ROUND)
+    hdRRect(d4, -5.0, -5.0, 100.0, 80.0, 12.0, 3.0)
+    hdtCheck(hdtGuardsIntact(p, W, H), "circle arc rrect at the corners leave the guards alone")
+    # a circle centred on a corner covers a quarter of its area
+    let d5: ptr<HudDisplay> = fresh(p, 1.0)
+    hdCircle(d5, 0.0, 0.0, 30.0)
+    hdtNear(hdtSum(p, W, H), 3.141592653589793 * 900.0 / 4.0, 3.0, "quarter circle at the corner")
+    # shapes entirely outside the framebuffer draw nothing (an inverted loop range must not run backwards)
+    let d8: ptr<HudDisplay> = fresh(p, 1.0)
+    hdRect(d8, 100.0, 10.0, 20.0, 20.0)
+    hdRect(d8, -50.0, 10.0, 20.0, 20.0)
+    hdRect(d8, 10.0, 90.0, 20.0, 20.0)
+    hdRectAA(d8, 10.0, -90.0, 20.0, 20.0)
+    hdCircle(d8, 200.0, 20.0, 15.0)
+    hdCircle(d8, -40.0, -40.0, 15.0)
+    hdLine(d8, 100.0, 10.0, 140.0, 30.0, 3.0, HD_CAP_ROUND)
+    hdLine(d8, -100.0, 10.0, -40.0, 30.0, 3.0, HD_CAP_BUTT)
+    hdArc(d8, 300.0, 300.0, 20.0, 0.0, 4.0, 3.0, HD_CAP_ROUND)
+    hdRRect(d8, 100.0, 100.0, 30.0, 30.0, 5.0, 0.0)
+    let off: array<f64, 6> = [100.0, 100.0, 140.0, 100.0, 120.0, 130.0]
+    let offp: ptr<f64> = off
+    hdPoly(d8, offp, 3)
+    hdtNear(hdtSum(p, W, H), 0.0, 0.0001, "shapes outside the framebuffer draw nothing")
+    hdtCheck(hdtGuardsIntact(p, W, H), "shapes outside leave the guards alone")
+    # clip rectangle
+    let d6: ptr<HudDisplay> = fresh(p, 1.0)
+    hdClip(d6, 20.0, 20.0, 10.0, 10.0)
+    hdRect(d6, 0.0, 0.0, 80.0, 64.0)
+    hdtNear(hdtSum(p, W, H), 100.0, 0.001, "clip limits a rect")
+    hdLine(d6, 0.0, 25.0, 80.0, 25.0, 3.0, HD_CAP_ROUND)
+    hdCircle(d6, 25.0, 25.0, 40.0)
+    hdtNear(hdtSum(p, W, H), 100.0, 0.001, "clip limits a line and a circle")
+    hdClipReset(d6)
+    # origin shifts everything
+    let d7: ptr<HudDisplay> = fresh(p, 1.0)
+    hdOrigin(d7, 30.0, 20.0)
+    hdRect(d7, 0.0, 0.0, 4.0, 4.0)
+    hdtCheck(hdtPixel(p, W, 30, 20) == 255 and hdtPixel(p, W, 29, 20) == 0, "origin offset")
+}
+
+function main() -> i32 {
+    let p: ptr<u8> = hdtBuffer(W, H)
+    testLines(p)
+    testRects(p)
+    testRound(p)
+    testPoly(p)
+    testBlend(p)
+    testEdges(p)
+    return hdtFinish("hud_test_draw")
+}

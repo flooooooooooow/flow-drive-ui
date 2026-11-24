@@ -1,0 +1,153 @@
+# The drawn slider-crank and the cylinder phases. The pose that the panel draws (vizPose) is built from
+# the crank angle by vector construction. It is compared with the exact formulas of the slider-crank
+# (Heywood chapter 2): the distance of the piston from top dead centre, the rod angle, and the rod length
+# held constant. The cylinder phases are compared with the firing order of the engine model for the inline
+# four and the inline six: each cylinder reaches firing TDC in the order 1-3-4-2 and 1-5-3-6-2-4, one
+# firing every 720 / n degrees. The valve lift curves that the panel draws are checked against the cosine
+# of the engine at the events it states.
+
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_geom { EngGeom, eng_geom_new, eng_x, eng_cyl_angle, eng_wrap360 }
+import engine.eng_valve { eng_lift_i, eng_lift_e }
+import viz.cycle { VizPose, vizPose, vizStroke }
+import viz.enginepanel { VizPanel, vizPanelNew }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish }
+
+function absv(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function pose() -> void {
+    let pr: EngParams = eng_params_skyactiv()
+    let a: f64 = 0.5 * pr.stroke
+    let l: f64 = pr.rod
+    let mut worstX: f64 = 0.0
+    let mut worstA: f64 = 0.0
+    let mut worstL: f64 = 0.0
+    let mut worstE: f64 = 0.0
+    let g: EngGeom = eng_geom_new(pr.bore, pr.stroke, pr.rod, pr.rc, 4)
+    for i in 0 to 721 step 1 {
+        let th: f64 = (i as f64)
+        let r: f64 = th * 0.017453292519943295
+        let p: VizPose = vizPose(a, l, th)
+        let exactX: f64 = a * (1.0 - cos(r)) + l - sqrt(l * l - a * a * sin(r) * sin(r))
+        let exactB: f64 = asin(a / l * sin(r))
+        let ex: f64 = absv(p.travel - exactX)
+        let ea: f64 = absv(p.rodAngle - exactB)
+        let dx: f64 = p.pinX
+        let dy: f64 = p.wristY - p.pinY
+        let el: f64 = absv(sqrt(dx * dx + dy * dy) - l)
+        let ee: f64 = absv(p.travel - eng_x(g, th))
+        if ex > worstX {
+            worstX = ex
+        }
+        if ea > worstA {
+            worstA = ea
+        }
+        if el > worstL {
+            worstL = el
+        }
+        if ee > worstE {
+            worstE = ee
+        }
+    }
+    println("piston travel error (pm)", worstX * 1.0e12, "rod angle error (prad)", worstA * 1.0e12, "rod length error (pm)", worstL * 1.0e12, "against eng_x (pm)", worstE * 1.0e12)
+    hdtCheck(worstX < 1.0e-12, "piston distance from TDC equals the slider-crank formula")
+    hdtCheck(worstA < 1.0e-12, "rod angle equals asin(a / l sin t)")
+    hdtCheck(worstL < 1.0e-12, "the rod keeps its length")
+    hdtCheck(worstE < 1.0e-12, "the pose equals the engine model piston position")
+    # known points: TDC, BDC, quarter turn
+    let p0: VizPose = vizPose(a, l, 0.0)
+    hdtNear(p0.travel, 0.0, 1.0e-15, "piston at TDC at 0 degrees")
+    let p1: VizPose = vizPose(a, l, 180.0)
+    hdtNear(p1.travel, 2.0 * a, 1.0e-12, "piston at BDC at 180 degrees travels the stroke")
+    let p2: VizPose = vizPose(a, l, 90.0)
+    hdtNear(p2.travel, a + l - sqrt(l * l - a * a), 1.0e-12, "quarter turn")
+    hdtNear(p2.rodAngle, asin(a / l), 1.0e-12, "rod angle at the quarter turn")
+}
+
+function order(layout: i32, want: array<i32, 6>, n: i32) -> void {
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.layout = layout
+    pr.ncyl = n
+    let p: ptr<VizPanel> = vizPanelNew(pr)
+    let g: EngGeom = p.g
+    for r in 0 to n step 1 {
+        hdtCheck(p.order[r] + 1 == want[r], "firing order list")
+    }
+    # sweep the reference angle through the cycle and note when each cylinder passes firing TDC
+    let seen: ptr<i32> = calloc_i(8)
+    let mut count: i32 = 0
+    let mut lastAt: f64 = -1000.0
+    let mut gapBad: bool = false
+    let mut th: f64 = 0.0
+    let mut prev: ptr<f64> = calloc_d(8)
+    for k in 0 to n step 1 {
+        prev[k] = eng_cyl_angle(g, k, -0.5)
+    }
+    while th < 720.0 {
+        for k in 0 to n step 1 {
+            let c: f64 = eng_cyl_angle(g, k, th)
+            if prev[k] < 0.0 and c >= 0.0 and prev[k] > -90.0 {
+                if count < 8 {
+                    seen[count] = k + 1
+                }
+                if lastAt > -999.0 and absv((th - lastAt) - 720.0 / (n as f64)) > 1.0 {
+                    gapBad = true
+                }
+                lastAt = th
+                count = count + 1
+            }
+            prev[k] = c
+        }
+        th = th + 0.5
+    }
+    println("cylinders", n, "firings in 720 degrees", count)
+    hdtCheck(count == n, "every cylinder fires once per cycle")
+    for r in 0 to n step 1 {
+        hdtCheck(seen[r] == want[r], "cylinders fire in the firing order")
+    }
+    hdtCheck(!gapBad, "one firing every 720 / n degrees")
+    # each cylinder angle is the reference angle less its offset
+    for k in 0 to n step 1 {
+        hdtNear(eng_cyl_angle(g, k, 100.0), eng_wrap360(100.0 - g.offs[k]), 1.0e-12, "cylinder angle is reference less offset")
+    }
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function calloc_i(n: i32) -> ptr<i32> {
+    return calloc(n as i64, 4) as ptr<i32>
+}
+
+function calloc_d(n: i32) -> ptr<f64> {
+    return calloc(n as i64, 8) as ptr<f64>
+}
+
+function strokes() -> void {
+    hdtCheck(vizStroke(10.0) == 0, "0 to 180 is the power stroke")
+    hdtCheck(vizStroke(200.0) == 1, "180 to 360 is exhaust")
+    hdtCheck(vizStroke(-300.0) == 2, "-360 to -180 is intake")
+    hdtCheck(vizStroke(-90.0) == 3, "-180 to 0 is compression")
+    let pr: EngParams = eng_params_skyactiv()
+    # the cosine lift peaks at the stated centre and is zero outside the duration
+    let ci: f64 = pr.ivc - 0.5 * pr.dur_i
+    hdtNear(eng_lift_i(pr, ci), pr.lmax_i, 1.0e-9, "intake lift peaks at lmax")
+    hdtNear(eng_lift_i(pr, ci + 0.5 * pr.dur_i + 1.0), 0.0, 1.0e-12, "intake valve closed after closing")
+    let ce: f64 = pr.evo + 0.5 * pr.dur_e
+    hdtNear(eng_lift_e(pr, ce), pr.lmax_e, 1.0e-9, "exhaust lift peaks at lmax")
+    hdtCheck(eng_lift_e(pr, pr.evo - 5.0) < 1.0e-9, "exhaust valve closed before opening")
+}
+
+function main() -> i32 {
+    pose()
+    order(4, [1, 3, 4, 2, 0, 0], 4)
+    order(6, [1, 5, 3, 6, 2, 4], 6)
+    strokes()
+    return hdtFinish("viz_test_geometry")
+}

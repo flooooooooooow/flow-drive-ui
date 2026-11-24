@@ -1,0 +1,201 @@
+# @module hud.state
+# The memory of the HUD between frames: damped needles, the 10 second histories, fade levels, the
+# peak markers, the fuel average, the track outline, the palette and the label table. hudStateNew
+# allocates it and hud_display_new attaches it to the display. Names carry a hud prefix.
+
+import hud.draw { HudDisplay, hdMinF, hdMaxF, hdClampF }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const HUD_HIST_RATE: f64 = 30.0
+export const HUD_HIST_N: i32 = 300
+export const HUD_HIST_CH: i32 = 8
+export const HUD_GHIST_N: i32 = 36
+export const HUD_FT_N: i32 = 120
+export const HUD_MAX_OPP: i32 = 32
+export const HUD_MAX_TRACK: i32 = 4096
+export const HUD_FADE_N: i32 = 32
+export const HUD_PAL_N: i32 = 32
+export const HUD_LABEL_N: i32 = 64
+
+# History channels
+export const HUD_CH_SPEED: i32 = 0
+export const HUD_CH_THROTTLE: i32 = 1
+export const HUD_CH_BRAKE: i32 = 2
+export const HUD_CH_STEER: i32 = 3
+export const HUD_CH_FZ0: i32 = 4
+
+export struct HudState {
+    t: f64,
+    lastTime: f64,
+    dt: f64,
+    frames: i32,
+    layout: i32,
+    # damped values
+    rpmV: f64,
+    rpmVel: f64,
+    spdV: f64,
+    spdVel: f64,
+    steerV: f64,
+    steerVel: f64,
+    deltaV: f64,
+    # redline flash and shift lights
+    redlineT: f64,
+    shiftT: f64,
+    shiftHold: f64,
+    # blinkers
+    blinkT: f64,
+    # g meter
+    gHist: ptr<f64>,
+    gHead: i32,
+    gCount: i32,
+    gSampleT: f64,
+    peakX: f64,
+    peakY: f64,
+    peakMag: f64,
+    peakAge: f64,
+    # time series
+    hist: ptr<f64>,
+    hHead: i32,
+    hCount: i32,
+    hSampleT: f64,
+    # fuel use
+    fuelKg: f64,
+    distM: f64,
+    lastOdo: f64,
+    # frame time history
+    ftHist: ptr<f64>,
+    ftHead: i32,
+    hudMs: f64,
+    hudMsSmooth: f64,
+    # widget fade levels
+    fade: ptr<f64>,
+    # track outline
+    trkX: ptr<f64>,
+    trkZ: ptr<f64>,
+    trkN: i32,
+    trkClosed: i32,
+    trkMinX: f64,
+    trkMaxX: f64,
+    trkMinZ: f64,
+    trkMaxZ: f64,
+    # opponents
+    oppX: ptr<f64>,
+    oppZ: ptr<f64>,
+    oppN: i32,
+    # colours
+    pal: ptr<i32>,
+    bright: f64,
+    night: bool,
+    palette: i32,
+    baseOpacity: f64,
+    # label overrides
+    labels: ptr<ptr<u8>>,
+    # scratch for per frame layout data
+    scratch: ptr<f64>,
+    # the largest tire load seen, for the load bars
+    fzMax: f64
+}
+
+export function hudStateNew() -> ptr<HudState> {
+    let s: ptr<HudState> = calloc(1, sizeof<HudState>()) as ptr<HudState>
+    s.lastTime = -1.0e30
+    s.dt = 1.0 / 60.0
+    s.layout = -1
+    s.gHist = calloc((2 * HUD_GHIST_N) as i64, 8) as ptr<f64>
+    s.hist = calloc((HUD_HIST_N * HUD_HIST_CH) as i64, 8) as ptr<f64>
+    s.ftHist = calloc(HUD_FT_N as i64, 8) as ptr<f64>
+    s.fade = calloc(HUD_FADE_N as i64, 8) as ptr<f64>
+    s.trkX = calloc(HUD_MAX_TRACK as i64, 8) as ptr<f64>
+    s.trkZ = calloc(HUD_MAX_TRACK as i64, 8) as ptr<f64>
+    s.oppX = calloc(HUD_MAX_OPP as i64, 8) as ptr<f64>
+    s.oppZ = calloc(HUD_MAX_OPP as i64, 8) as ptr<f64>
+    s.pal = calloc(HUD_PAL_N as i64, 4) as ptr<i32>
+    s.labels = calloc(HUD_LABEL_N as i64, 8) as ptr<ptr<u8>>
+    s.scratch = calloc(512, 8) as ptr<f64>
+    s.bright = 1.0
+    s.fzMax = 4000.0
+    return s
+}
+
+export function hudStateOf(d: ptr<HudDisplay>) -> ptr<HudState> {
+    return d.user as ptr<HudState>
+}
+
+# The track outline: n points of the road centre line (x, z in metres). closed is 1 for a circuit.
+# Points beyond HUD_MAX_TRACK are thinned evenly.
+export function hudSetTrack(s: ptr<HudState>, xs: ptr<f64>, zs: ptr<f64>, n: i32, closed: i32) -> void {
+    let mut step: i32 = 1
+    while (n + step - 1) / step > HUD_MAX_TRACK {
+        step = step + 1
+    }
+    let mut m: i32 = 0
+    let mut i: i32 = 0
+    s.trkMinX = 1.0e30
+    s.trkMaxX = -1.0e30
+    s.trkMinZ = 1.0e30
+    s.trkMaxZ = -1.0e30
+    while i < n {
+        s.trkX[m] = xs[i]
+        s.trkZ[m] = zs[i]
+        s.trkMinX = hdMinF(s.trkMinX, xs[i])
+        s.trkMaxX = hdMaxF(s.trkMaxX, xs[i])
+        s.trkMinZ = hdMinF(s.trkMinZ, zs[i])
+        s.trkMaxZ = hdMaxF(s.trkMaxZ, zs[i])
+        m = m + 1
+        i = i + step
+    }
+    s.trkN = m
+    s.trkClosed = closed
+}
+
+# Positions of the other cars, for the minimap. n is clamped to HUD_MAX_OPP.
+export function hudSetOpponents(s: ptr<HudState>, xs: ptr<f64>, zs: ptr<f64>, n: i32) -> void {
+    let m: i32 = n
+    let mut k: i32 = m
+    if k > HUD_MAX_OPP {
+        k = HUD_MAX_OPP
+    }
+    for i in 0 to k step 1 {
+        s.oppX[i] = xs[i]
+        s.oppZ[i] = zs[i]
+    }
+    s.oppN = k
+}
+
+# Replace a label (see hud.theme for the ids). The string must stay alive while the HUD uses it.
+export function hudSetLabel(s: ptr<HudState>, id: i32, text: string) -> void {
+    if id >= 0 and id < HUD_LABEL_N {
+        s.labels[id] = text as ptr<u8>
+    }
+}
+
+# Push the history sample for this frame. Called at HUD_HIST_RATE.
+export function hudHistPush(s: ptr<HudState>, ch: i32, v: f64) -> void {
+    s.hist[ch * HUD_HIST_N + s.hHead] = v
+}
+
+export function hudHistAt(s: ptr<HudState>, ch: i32, k: i32) -> f64 {
+    # k = 0 is the newest sample, k = hCount - 1 the oldest
+    let mut idx: i32 = s.hHead - 1 - k
+    while idx < 0 {
+        idx = idx + HUD_HIST_N
+    }
+    return s.hist[ch * HUD_HIST_N + idx]
+}
+
+export function hudClampI(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+export function hudClamp(v: f64, lo: f64, hi: f64) -> f64 {
+    return hdClampF(v, lo, hi)
+}

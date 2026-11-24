@@ -1,0 +1,874 @@
+# @module viz.enginepanel
+# The engine state panel: a column on the right of the screen that slides in and out (key P) and shows
+# the engine of the vehicle live. For the combustion engine it draws the cylinders with the crank, rods,
+# pistons, valves, flame and spark, the pressure-volume diagram, the pressure against crank angle with the
+# valve events, the torque pulsation and the numbers of the cycle. For the electric drive it draws the
+# motor, the efficiency map with the operating point, the dq currents, the pack and the numbers.
+#
+# Animation without recomputing the thermodynamics. The panel keeps its own crank angle. Each frame
+# it advances by the engine speed times the frame time, slowed down when the true motion would skip
+# more than capDeg degrees (the label shows the slow motion factor). Everything that depends on the crank
+# angle is read from the cycle table that viz.cycle records from the engine, by interpolation. Cylinder k
+# reads the table at its own crank angle, which is the reference angle less its firing offset. The slider
+# crank is built from the angle by construction (vizPose). Valve lift is the closed form of the engine
+# (eng_lift_i, eng_lift_e), a cosine. Names carry a viz prefix.
+
+import hud.draw { HudDisplay, hdColor, hdRRect, hdRect, hdLine, hdCircle, hdArc, hdPoly, hdClip, hdClipReset, hdOrigin, hdLayoutScale, hdMinF, hdMaxF, hdClampF, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdNum, hdJoin, HD_LEFT, HD_CENTER, HD_RIGHT }
+import viz.prim { VZ_PI, VZ_TAU, VZ_PANEL, VZ_EDGE, VZ_TEXT, VZ_DIM, VZ_FAINT, VZ_GRID, VZ_CYAN, VZ_ORANGE, VZ_GREEN, VZ_AMBER, VZ_RED, VZ_STEEL, VZ_STEEL_DK, VZ_BLUE, VZ_VIOLET, vzMix, vzHeat, vzLoad, vzText, vzTextB, vzPanel, vzEllipse, vzEllipseRing }
+import viz.state { VizState }
+import viz.cycle { VizCycle, VizPose, VIZ_NB, VIZ_CH_P, VIZ_CH_TU, VIZ_CH_TB, VIZ_CH_XB, VIZ_CH_TQ, vizCycNew, vizCycAt, vizBinAngle, vizPose, vizStroke }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_geom { EngGeom, eng_geom_new, eng_vol, eng_cyl_angle, eng_wrap360 }
+import engine.eng_valve { eng_lift_i, eng_lift_e }
+import electric.drive { ElParams, ElDrive, el_params_default, el_drive, el_torque_limit }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const VIZ_PN_W: f64 = 340.0
+export const VIZ_PN_H: f64 = 508.0
+const PN_MAPX: i32 = 22
+const PN_MAPY: i32 = 12
+
+export struct VizPanel {
+    visible: i32,
+    slide: f64,
+    px: f64,
+    py: f64,
+    k: f64,
+    noClip: i32,
+    capDeg: f64,
+    theta: f64,
+    slow: f64,
+    pr: EngParams,
+    g: EngGeom,
+    cyc: ptr<VizCycle>,
+    vol: ptr<f64>,
+    liftI: ptr<f64>,
+    liftE: ptr<f64>,
+    order: ptr<i32>,
+    el: ptr<ElParams>,
+    effMap: ptr<f64>,
+    effDone: i32,
+    opClock: f64,
+    powHist: ptr<f64>,
+    powPos: i32,
+    powClock: f64,
+    sm: ptr<f64>,
+    buf: ptr<f64>,
+    time: f64
+}
+
+# A panel for an engine described by pr (the parameters of the engine that the cycle recorder reads).
+export function vizPanelNew(pr: EngParams) -> ptr<VizPanel> {
+    let p: ptr<VizPanel> = calloc(1, sizeof<VizPanel>()) as ptr<VizPanel>
+    p.pr = pr
+    p.g = eng_geom_new(pr.bore, pr.stroke, pr.rod, pr.rc, pr.layout)
+    p.cyc = vizCycNew()
+    p.visible = 0
+    p.k = 1.0
+    p.capDeg = 9.0
+    p.vol = calloc(VIZ_NB as i64, 8) as ptr<f64>
+    for i in 0 to VIZ_NB step 1 {
+        p.vol[i] = eng_vol(p.g, vizBinAngle(i)) * 1.0e6
+    }
+    p.liftI = calloc(121, 8) as ptr<f64>
+    p.liftE = calloc(121, 8) as ptr<f64>
+    for i in 0 to 121 step 1 {
+        let th: f64 = -360.0 + 6.0 * (i as f64)
+        p.liftI[i] = eng_lift_i(pr, th) * 1000.0
+        p.liftE[i] = eng_lift_e(pr, th) * 1000.0
+    }
+    # firing order: the cylinders sorted by their firing offset
+    p.order = calloc(8, 4) as ptr<i32>
+    for r in 0 to p.g.ncyl step 1 {
+        let mut best: i32 = 0
+        let mut bo: f64 = 1.0e9
+        for k in 0 to p.g.ncyl step 1 {
+            let o: f64 = p.g.offs[k]
+            let mut taken: bool = false
+            for q in 0 to r step 1 {
+                if p.order[q] == k {
+                    taken = true
+                }
+            }
+            if !taken and o < bo {
+                bo = o
+                best = k
+            }
+        }
+        p.order[r] = best
+    }
+    p.el = calloc(1, sizeof<ElParams>()) as ptr<ElParams>
+    p.el[0] = el_params_default()
+    p.effMap = calloc((PN_MAPX * PN_MAPY) as i64, 8) as ptr<f64>
+    p.powHist = calloc(120, 8) as ptr<f64>
+    p.sm = calloc(32, 8) as ptr<f64>
+    p.buf = calloc(64, 8) as ptr<f64>
+    return p
+}
+
+function pnAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Motor speed range of the efficiency map in rad/s and its torque range, from the machine parameters.
+const PN_WMAX: f64 = 1466.0
+const PN_TMAX: f64 = 320.0
+
+function pnMapCell(p: ptr<VizPanel>, ix: i32, iy: i32) -> void {
+    let w: f64 = PN_WMAX * ((ix as f64) + 0.5) / (PN_MAPX as f64)
+    let t: f64 = PN_TMAX * ((iy as f64) + 0.5) / (PN_MAPY as f64)
+    let tl: f64 = el_torque_limit(p.el, w, 355.0, 333.15, 333.15, 333.15)
+    if t > tl {
+        p.effMap[iy * PN_MAPX + ix] = -1.0
+        return
+    }
+    let o: ElDrive = el_drive(p.el, t, w, 355.0, 333.15, 333.15)
+    p.effMap[iy * PN_MAPX + ix] = o.eta
+}
+
+# ---- update --------------------------------------------------------------------------------------
+
+# Advance the animation by dt of simulated time between drawn frames, move the slide, and for the electric
+# drive evaluate the machine at the present torque and speed (about 20 times per second of simulated
+# time) and fill the efficiency map a few cells per frame.
+export function vizPanelUpdate(p: ptr<VizPanel>, s: ptr<VizState>, dt: f64) -> void {
+    let target: f64 = if p.visible != 0 { 1.0 } else { 0.0 }
+    let sd: f64 = if dt > 0.0 { hdMinF(dt, 0.05) } else { 0.016 }
+    p.slide = p.slide + (target - p.slide) * hdMinF(1.0, sd * 9.0)
+    if p.slide < 0.002 and target == 0.0 {
+        p.slide = 0.0
+    }
+    if p.slide > 0.998 and target == 1.0 {
+        p.slide = 1.0
+    }
+    if dt <= 0.0 {
+        return
+    }
+    p.time = p.time + dt
+    let trueDeg: f64 = s.rpm * 6.0 * dt
+    let top: f64 = hdMaxF(s.rpm_redline, 1000.0)
+    let cap: f64 = p.capDeg * (0.25 + 0.75 * pow(hdMinF(1.0, s.rpm / top), 0.6))
+    let mut step: f64 = trueDeg
+    p.slow = 1.0
+    if trueDeg > cap {
+        step = cap
+        p.slow = trueDeg / cap
+    }
+    p.theta = eng_wrap360(p.theta + step)
+    # The efficiency map belongs to the electric view. Avoid evaluating the
+    # motor model during combustion sessions, where the map is never drawn.
+    if s.is_electric > 0.5 {
+        for i in 0 to 2 step 1 {
+            if p.effDone < PN_MAPX * PN_MAPY {
+                pnMapCell(p, p.effDone % PN_MAPX, p.effDone / PN_MAPX)
+                p.effDone = p.effDone + 1
+            }
+        }
+    }
+    if s.is_electric > 0.5 {
+        p.opClock = p.opClock + dt
+        if p.opClock > 0.05 {
+            p.opClock = 0.0
+            let w: f64 = pnAbs(s.rpm) * 0.10471975511965977
+            let tl: f64 = el_torque_limit(p.el, w, s.dc_voltage_v, 333.15, 333.15, 333.15)
+            let mut t: f64 = s.engine_torque_nm
+            if t > tl {
+                t = tl
+            }
+            if t < -tl {
+                t = -tl
+            }
+            let o: ElDrive = el_drive(p.el, t, w, s.dc_voltage_v, 333.15, 333.15)
+            p.sm[20] = o.id
+            p.sm[21] = o.iq
+            p.sm[22] = o.eta
+            p.sm[23] = o.lossCu + o.lossFe + o.lossMech
+            p.sm[24] = o.lossInv
+            p.sm[25] = tl
+        }
+        # the host may refill the state every frame, so the last evaluation is written back each call
+        s.motor_id_a = p.sm[20]
+        s.motor_iq_a = p.sm[21]
+        s.motor_eta = p.sm[22]
+        s.motor_loss_w = p.sm[23]
+        s.inverter_loss_w = p.sm[24]
+        s.motor_torque_limit_nm = p.sm[25]
+        p.powClock = p.powClock + dt
+        while p.powClock >= 0.05 {
+            p.powClock = p.powClock - 0.05
+            p.powHist[p.powPos] = s.battery_power_w
+            p.powPos = (p.powPos + 1) % 120
+        }
+    }
+    # smoothed copies of the numbers, so that the once-per-cycle steps of the engine do not flicker
+    let a: f64 = hdMinF(1.0, dt * 10.0)
+    p.sm[0] = p.sm[0] + (s.torque_ind_nm - p.sm[0]) * a
+    p.sm[1] = p.sm[1] + (s.torque_brake_nm - p.sm[1]) * a
+    p.sm[2] = p.sm[2] + (s.power_kw - p.sm[2]) * a
+    p.sm[3] = p.sm[3] + (s.bmep_bar - p.sm[3]) * a
+    p.sm[4] = p.sm[4] + (s.imep_bar - p.sm[4]) * a
+    p.sm[5] = p.sm[5] + (s.ve - p.sm[5]) * a
+    p.sm[6] = p.sm[6] + (s.lambda - p.sm[6]) * a
+    p.sm[7] = p.sm[7] + (s.t_exh_k - p.sm[7]) * a
+    p.sm[8] = p.sm[8] + (s.p_im_kpa - p.sm[8]) * a
+    p.sm[9] = p.sm[9] + (s.fuel_kgs - p.sm[9]) * a
+    p.sm[10] = p.sm[10] + (s.bsfc_gkwh - p.sm[10]) * a
+    p.sm[11] = p.sm[11] + (s.rpm - p.sm[11]) * hdMinF(1.0, dt * 25.0)
+}
+
+# ---- combustion engine -------------------------------------------------------------------------------
+
+const PN_COL: f64 = 10.0
+
+function pnStrokeName(st: i32) -> string {
+    if st == 0 {
+        return "POWER"
+    }
+    if st == 1 {
+        return "EXHAUST"
+    }
+    if st == 2 {
+        return "INTAKE"
+    }
+    return "COMPRESS"
+}
+
+function pnStrokeCol(st: i32) -> i32 {
+    if st == 0 {
+        return VZ_ORANGE
+    }
+    if st == 1 {
+        return VZ_RED
+    }
+    if st == 2 {
+        return VZ_CYAN
+    }
+    return VZ_VIOLET
+}
+
+# One cylinder column: block, gas, valves, plug, piston, rod and crank at the crank angle of that cylinder.
+function pnCylinder(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, k: i32, cx: f64, cy: f64, sc: f64, colW: f64) -> void {
+    let g: EngGeom = p.g
+    let c: ptr<VizCycle> = p.cyc
+    let th: f64 = eng_cyl_angle(g, k, p.theta)
+    let a: f64 = g.a * 1000.0
+    let l: f64 = g.rod * 1000.0
+    let pose: VizPose = vizPose(a, l, th)
+    let bw: f64 = g.bore * 1000.0 * sc
+    let crownOff: f64 = 30.0
+    let clr: f64 = g.stroke * 1000.0 / (g.rc - 1.0)
+    let ceilMm: f64 = a + l + crownOff + clr
+    let yCeil: f64 = cy - ceilMm * sc
+    let yCrown: f64 = cy - (pose.wristY + crownOff) * sc
+    let yWrist: f64 = cy - pose.wristY * sc
+    let x0: f64 = cx - 0.5 * bw
+    # block walls
+    hdColor(d, 0x1C232D, 1.0)
+    hdRect(d, x0 - 5.0, yCeil - 3.0, 5.0, cy - yCeil + 30.0 * sc + 4.0)
+    hdRect(d, x0 + bw, yCeil - 3.0, 5.0, cy - yCeil + 30.0 * sc + 4.0)
+    hdRect(d, x0 - 5.0, yCeil - 6.0, bw + 10.0, 4.0)
+    # gas state from the cycle table
+    let st: i32 = vizStroke(th)
+    let mut tu: f64 = 300.0
+    let mut tb: f64 = 300.0
+    let mut xb: f64 = 0.0
+    let mut pb: f64 = 1.0
+    if c.ready != 0 {
+        tu = vizCycAt(c, VIZ_CH_TU, th)
+        tb = vizCycAt(c, VIZ_CH_TB, th)
+        xb = vizCycAt(c, VIZ_CH_XB, th)
+        pb = vizCycAt(c, VIZ_CH_P, th)
+    }
+    let pmax: f64 = hdMaxF(c.pmax, 5.0)
+    let rel: f64 = hdClampF(pb / pmax, 0.0, 1.0)
+    let closedBurn: bool = c.ready != 0 and th > c.spark and th < 140.0 and c.xb1 - c.xb0 > 0.2
+    let mut xbn: f64 = 0.0
+    if closedBurn {
+        xbn = hdClampF((xb - c.xb0) / (c.xb1 - c.xb0), 0.0, 1.0)
+    }
+    let cold: i32 = vzMix(0x16283D, 0x5B3FA0, hdClampF((tu - 300.0) / 700.0, 0.0, 1.0))
+    let mut base: i32 = cold
+    if st == 2 {
+        base = vzMix(0x16384D, 0x1F6A8A, 0.6)
+    }
+    if st == 1 {
+        base = vzMix(0x3A2230, vzHeat(hdClampF((tb - 500.0) / 2000.0, 0.0, 1.0)), 0.45)
+    }
+    let h: f64 = yCrown - yCeil
+    if h > 0.5 {
+        hdColor(d, base, 0.55 + 0.4 * rel)
+        hdRect(d, x0, yCeil, bw, h)
+        # burned zone: a kernel from the plug that grows with the burned fraction, clipped to the chamber
+        if xbn > 0.004 {
+            let rmax: f64 = sqrt(bw * bw + h * h)
+            let rf: f64 = rmax * sqrt(xbn)
+            pnChamberClip(d, p, cx, x0, bw, yCeil, h)
+            let hc: i32 = vzHeat(hdClampF((tb - 1200.0) / 2200.0, 0.0, 1.0))
+            hdColor(d, hc, 0.85)
+            vzEllipse(d, cx, yCeil, rf, rf)
+            let hr: f64 = if c.hrrMax > 0.0 { hdClampF((vizCycAt(c, VIZ_CH_XB, th + 1.0) - vizCycAt(c, VIZ_CH_XB, th - 1.0)) * 0.5 / (c.xb1 - c.xb0) / c.hrrMax, 0.0, 1.0) } else { 0.0 }
+            if hr > 0.03 and xbn < 0.99 {
+                hdColor(d, vzHeat(0.55 + 0.45 * hr), 0.35 + 0.6 * hr)
+                vzEllipseRing(d, cx, yCeil, rf, rf, 1.0 + 1.6 * hr)
+            }
+            pnPanelClip(d, p)
+        }
+    }
+    # spark
+    let dspark: f64 = th - c.spark
+    let plugX: f64 = cx
+    hdColor(d, 0xC9D1DC, 1.0)
+    hdRect(d, plugX - 1.2, yCeil - 9.0, 2.4, 7.0)
+    if c.ready != 0 and dspark >= 0.0 and dspark < 7.0 {
+        hdColor(d, 0xFFF3B0, 1.0 - dspark / 7.0)
+        hdCircle(d, plugX, yCeil + 1.0, 4.5 - dspark * 0.3)
+        hdColor(d, 0xFFFFFF, 1.0 - dspark / 7.0)
+        hdLine(d, plugX - 6.0, yCeil + 5.0, plugX + 6.0, yCeil - 3.0, 1.2, HD_CAP_ROUND)
+    }
+    # valves: heads drop by the lift into the chamber, stems above the ceiling
+    let li: f64 = eng_lift_i(p.pr, th) * 1000.0
+    let le: f64 = eng_lift_e(p.pr, th) * 1000.0
+    let vwI: f64 = p.pr.dv_i * 1000.0 * sc * 0.9
+    let vwE: f64 = p.pr.dv_e * 1000.0 * sc * 0.9
+    let xi: f64 = cx - 0.27 * bw
+    let xe: f64 = cx + 0.27 * bw
+    pnValve(d, xi, yCeil, vwI, li * sc, VZ_CYAN, li)
+    pnValve(d, xe, yCeil, vwE, le * sc, VZ_RED, le)
+    # piston
+    let pTop: f64 = yCrown
+    let pBot: f64 = yWrist + crownOff * sc
+    hdColor(d, 0x8C96A5, 1.0)
+    hdRect(d, x0 + 1.0, pTop, bw - 2.0, pBot - pTop)
+    hdColor(d, 0x5E6878, 1.0)
+    hdRect(d, x0 + 1.0, pTop + 6.0, bw - 2.0, 1.2)
+    hdRect(d, x0 + 1.0, pTop + 10.0, bw - 2.0, 1.2)
+    hdColor(d, 0x2A323D, 1.0)
+    hdCircle(d, cx, yWrist, 2.6)
+    # crank: circle of the pin path, web, pin, counterweight
+    let pinX: f64 = cx + pose.pinX * sc
+    let pinY: f64 = cy - pose.pinY * sc
+    hdColor(d, VZ_EDGE, 1.0)
+    hdArc(d, cx, cy, a * sc, 0.0, VZ_TAU, 0.8, HD_CAP_BUTT)
+    # connecting rod
+    hdColor(d, 0xB8C2D0, 1.0)
+    hdLine(d, cx, yWrist, pinX, pinY, 2.6, HD_CAP_ROUND)
+    let cwx: f64 = cx - pose.pinX * sc
+    let cwy: f64 = cy + pose.pinY * sc
+    hdColor(d, 0x4B5565, 1.0)
+    hdLine(d, cx, cy, cwx, cwy, 6.0, HD_CAP_BUTT)
+    hdCircle(d, cwx, cwy, 6.0)
+    hdColor(d, 0x7C8797, 1.0)
+    hdLine(d, cx, cy, pinX, pinY, 4.0, HD_CAP_BUTT)
+    hdColor(d, 0xE8ECF2, 1.0)
+    hdCircle(d, pinX, pinY, 3.2)
+    hdColor(d, 0x1A2029, 1.0)
+    hdCircle(d, cx, cy, 3.0)
+    # stroke label and firing marker under the column
+    let sc2: i32 = pnStrokeCol(st)
+    hdColor(d, sc2, 0.9)
+    hdRRect(d, cx - 0.5 * colW + 3.0, cy + 31.0, colW - 6.0, 11.0, 3.0, 0.0)
+    vzTextB(d, cx, cy + 39.5, pnStrokeName(st), if colW < 60.0 { 6.5 } else { 7.5 }, HD_CENTER, 0x0D1117, 1.0)
+    # cylinder number, lit for the next to fire (within 30 degrees before firing TDC) and the one that is firing
+    let firing: bool = th >= 0.0 and th < 25.0
+    let next: bool = th >= -35.0 and th < 0.0
+    let nc: i32 = if firing { VZ_ORANGE } else { if next { VZ_AMBER } else { VZ_FAINT } }
+    hdColor(d, nc, 1.0)
+    hdCircle(d, cx, cy + 51.0, 7.0)
+    vzTextB(d, cx, cy + 54.0, hdNum((k + 1) as f64, 0), 8.5, HD_CENTER, if firing or next { 0x0D1117 } else { VZ_TEXT }, 1.0)
+}
+
+function pnPanelClip(d: ptr<HudDisplay>, p: ptr<VizPanel>) -> void {
+    if p.noClip == 0 {
+        hdClip(d, 0.0, 0.0, VIZ_PN_W, VIZ_PN_H)
+    } else {
+        hdClipReset(d)
+    }
+}
+
+function pnChamberClip(d: ptr<HudDisplay>, p: ptr<VizPanel>, cx: f64, x0: f64, bw: f64, y0: f64, h: f64) -> void {
+    hdClip(d, x0, y0, bw, h)
+}
+
+function pnValve(d: ptr<HudDisplay>, x: f64, yCeil: f64, w: f64, drop: f64, col: i32, lift: f64) -> void {
+    let open: bool = lift > 0.15
+    hdColor(d, vzMix(VZ_STEEL_DK, col, if open { 0.9 } else { 0.0 }), 1.0)
+    hdRect(d, x - 0.8, yCeil + drop - 10.0, 1.6, 10.0)
+    hdRect(d, x - 0.5 * w, yCeil + drop - 1.0, w, 2.2)
+    if open {
+        hdColor(d, col, 0.9)
+        hdLine(d, x - 0.5 * w - 1.0, yCeil - 4.0, x - 0.5 * w - 5.0, yCeil - 10.0, 1.2, HD_CAP_ROUND)
+        hdLine(d, x + 0.5 * w + 1.0, yCeil - 4.0, x + 0.5 * w + 5.0, yCeil - 10.0, 1.2, HD_CAP_ROUND)
+    }
+}
+
+# Section A: the cylinders, from y = 26.
+function pnCylinders(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>) -> void {
+    let g: EngGeom = p.g
+    let n: i32 = g.ncyl
+    let colW: f64 = (VIZ_PN_W - 16.0) / (n as f64)
+    let mut sc: f64 = colW * 0.80 / (g.bore * 1000.0)
+    if sc > 0.44 {
+        sc = 0.44
+    }
+    let cy: f64 = 26.0 + ((g.a + g.rod) * 1000.0 + 30.0 + g.stroke * 1000.0 / (g.rc - 1.0)) * sc + 14.0
+    for k in 0 to n step 1 {
+        let cx: f64 = 8.0 + colW * ((k as f64) + 0.5)
+        pnCylinder(d, p, s, k, cx, cy, sc, colW)
+    }
+    # firing order line
+    let mut fo: string = ""
+    for r in 0 to n step 1 {
+        fo = hdJoin(fo, hdNum((p.order[r] + 1) as f64, 0))
+        if r < n - 1 {
+            fo = hdJoin(fo, " ")
+        }
+    }
+    vzText(d, 10.0, cy + 71.0, "FIRING ORDER", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 84.0, cy + 71.0, fo, 8.5, HD_LEFT, VZ_TEXT, 1.0)
+    let cr: f64 = eng_wrap360(p.theta)
+    let mut cdeg: f64 = cr
+    if cdeg < 0.0 {
+        cdeg = cdeg + 720.0
+    }
+    vzText(d, VIZ_PN_W - 10.0, cy + 71.0, hdJoin(hdJoin("CRANK ", hdNum(cdeg, 0)), " DEG"), 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    if p.cyc.ready == 0 {
+        vzText(d, VIZ_PN_W * 0.5, 40.0, "WAITING FOR THE FIRST CYCLE", 8.0, HD_CENTER, VZ_AMBER, 1.0)
+    }
+}
+
+# Section B left: the pressure-volume diagram of cylinder 1. The loop of the last cycle is a faint
+# trace and the part of the loop of the last 120 degrees before the present crank angle is bright.
+function pnPv(d: ptr<HudDisplay>, p: ptr<VizPanel>, x: f64, y: f64, w: f64, h: f64) -> void {
+    let c: ptr<VizCycle> = p.cyc
+    hdColor(d, 0x0A0D12, 0.55)
+    hdRect(d, x, y, w, h)
+    vzText(d, x + 3.0, y + 9.0, "P-V", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    if c.ready == 0 {
+        return
+    }
+    let vmin: f64 = p.vol[0]
+    let vmax: f64 = p.vol[0]
+    for i in 0 to VIZ_NB step 6 {
+        vmin = hdMinF(vmin, p.vol[i])
+        vmax = hdMaxF(vmax, p.vol[i])
+    }
+    let pm: f64 = hdMaxF(c.pmax * 1.08, 4.0)
+    let ix: f64 = x + 4.0
+    let iw: f64 = w - 8.0
+    let iy: f64 = y + 14.0
+    let ih: f64 = h - 24.0
+    # frame lines at 1 bar and every 20 bar
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, ix, iy + ih - ih * 1.0 / pm, iw, 0.8)
+    let mut px: f64 = 0.0
+    let mut py: f64 = 0.0
+    hdColor(d, VZ_CYAN, 0.35)
+    for i in 0 to 121 step 1 {
+        let b: i32 = (i * 3) % VIZ_NB
+        let vx: f64 = ix + iw * (p.vol[b] - vmin) / (vmax - vmin)
+        let vy: f64 = iy + ih - ih * c.last[VIZ_CH_P * VIZ_NB + b] / pm
+        if i > 0 {
+            hdLine(d, px, py, vx, vy, 1.0, HD_CAP_BUTT)
+        }
+        px = vx
+        py = vy
+    }
+    # bright part: the last 120 degrees up to the present angle
+    let th: f64 = p.theta
+    let mut qx: f64 = 0.0
+    let mut qy: f64 = 0.0
+    for i in 0 to 41 step 1 {
+        let a: f64 = eng_wrap360(th - 120.0 + 3.0 * (i as f64))
+        let b: i32 = (floor((a + 360.0) / 720.0 * (VIZ_NB as f64) + 0.5) as i32) % VIZ_NB
+        let vx: f64 = ix + iw * (p.vol[b] - vmin) / (vmax - vmin)
+        let vy: f64 = iy + ih - ih * vizCycAt(c, VIZ_CH_P, a) / pm
+        if i > 0 {
+            hdColor(d, VZ_ORANGE, 0.25 + 0.75 * (i as f64) / 40.0)
+            hdLine(d, qx, qy, vx, vy, 1.6, HD_CAP_ROUND)
+        }
+        qx = vx
+        qy = vy
+    }
+    hdColor(d, 0xFFFFFF, 1.0)
+    hdCircle(d, qx, qy, 2.4)
+    vzText(d, x + w - 3.0, y + 9.0, hdJoin(hdNum(c.pmax, 0), " BAR"), 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzText(d, ix, y + h - 3.0, hdJoin(hdNum(vmin, 0), " CM3"), 7.0, HD_LEFT, VZ_FAINT, 1.0)
+    vzText(d, ix + iw, y + h - 3.0, hdJoin(hdNum(vmax, 0), " CM3"), 7.0, HD_RIGHT, VZ_FAINT, 1.0)
+}
+
+# Section B right: pressure against crank angle for the last cycle, with the lift curves of the valves,
+# the spark and the 50 percent burned markers, and the present crank angle.
+function pnPtheta(d: ptr<HudDisplay>, p: ptr<VizPanel>, x: f64, y: f64, w: f64, h: f64) -> void {
+    let c: ptr<VizCycle> = p.cyc
+    hdColor(d, 0x0A0D12, 0.55)
+    hdRect(d, x, y, w, h)
+    vzText(d, x + 3.0, y + 9.0, "P-THETA", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    let ix: f64 = x + 4.0
+    let iw: f64 = w - 8.0
+    let band: f64 = 16.0
+    let iy: f64 = y + 14.0
+    let ih: f64 = h - 14.0 - band - 2.0
+    let pm: f64 = hdMaxF(c.pmax * 1.08, 4.0)
+    # valve events band: lift curves of the two valves
+    let by: f64 = y + h - band
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, ix, by + band - 1.0, iw, 0.8)
+    let lm: f64 = hdMaxF(p.pr.lmax_i, p.pr.lmax_e) * 1000.0
+    let mut ax: f64 = 0.0
+    let mut ay: f64 = 0.0
+    let mut bx: f64 = 0.0
+    let mut bY: f64 = 0.0
+    for i in 0 to 121 step 2 {
+        let fx: f64 = ix + iw * (i as f64) / 120.0
+        let fi: f64 = by + band - 1.0 - (band - 3.0) * p.liftI[i] / lm
+        let fe: f64 = by + band - 1.0 - (band - 3.0) * p.liftE[i] / lm
+        if i > 0 {
+            hdColor(d, VZ_CYAN, 0.95)
+            hdLine(d, ax, ay, fx, fi, 1.1, HD_CAP_BUTT)
+            hdColor(d, VZ_RED, 0.95)
+            hdLine(d, bx, bY, fx, fe, 1.1, HD_CAP_BUTT)
+        }
+        ax = fx
+        ay = fi
+        bx = fx
+        bY = fe
+    }
+    vzText(d, ix + 2.0, by + 6.5, "IN", 6.5, HD_LEFT, VZ_CYAN, 1.0)
+    vzText(d, ix + iw - 2.0, by + 6.5, "EX", 6.5, HD_RIGHT, VZ_RED, 1.0)
+    if c.ready != 0 {
+        let mut px: f64 = ix
+        let mut py: f64 = iy + ih
+        hdColor(d, VZ_ORANGE, 1.0)
+        for i in 0 to 121 step 1 {
+            let b: i32 = (i * 3) % VIZ_NB
+            let fx: f64 = ix + iw * (i as f64) / 120.0
+            let fy: f64 = iy + ih - ih * c.last[VIZ_CH_P * VIZ_NB + b] / pm
+            if i > 0 {
+                hdLine(d, px, py, fx, fy, 1.3, HD_CAP_BUTT)
+            }
+            px = fx
+            py = fy
+        }
+        # markers
+        let sx: f64 = ix + iw * (c.spark + 360.0) / 720.0
+        hdColor(d, VZ_AMBER, 0.95)
+        hdRect(d, sx - 0.5, iy, 1.0, ih)
+        vzText(d, sx - 2.0, iy + 8.0, "SPARK", 6.5, HD_RIGHT, VZ_AMBER, 1.0)
+        if c.x50 < 1.0e8 {
+            let hx: f64 = ix + iw * (c.x50 + 360.0) / 720.0
+            hdColor(d, VZ_GREEN, 0.95)
+            hdRect(d, hx - 0.5, iy, 1.0, ih)
+            vzText(d, hx + 2.0, iy + 8.0, hdJoin("50% ", hdJoin(hdNum(c.x50, 0), " DEG")), 6.5, HD_LEFT, VZ_GREEN, 1.0)
+        }
+    }
+    # cursor at the present crank angle
+    let cx: f64 = ix + iw * (p.theta + 360.0) / 720.0
+    hdColor(d, 0xFFFFFF, 0.8)
+    hdRect(d, cx - 0.5, iy, 1.0, ih + band)
+}
+
+# Section C: the torque pulsation, the gas torque of all cylinders over the cycle, from the recording.
+function pnPulse(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, x: f64, y: f64, w: f64, h: f64) -> void {
+    let c: ptr<VizCycle> = p.cyc
+    hdColor(d, 0x0A0D12, 0.55)
+    hdRect(d, x, y, w, h)
+    vzText(d, x + 3.0, y + 9.0, "GAS TORQUE OVER THE CYCLE", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    if c.ready == 0 {
+        return
+    }
+    let mut lo: f64 = 1.0e9
+    let mut hi: f64 = -1.0e9
+    for i in 0 to VIZ_NB step 3 {
+        let v: f64 = c.last[VIZ_CH_TQ * VIZ_NB + i]
+        lo = hdMinF(lo, v)
+        hi = hdMaxF(hi, v)
+    }
+    lo = hdMinF(lo, 0.0)
+    hi = hdMaxF(hi, 10.0)
+    let ix: f64 = x + 4.0
+    let iw: f64 = w - 8.0
+    let iy: f64 = y + 13.0
+    let ih: f64 = h - 16.0
+    let zy: f64 = iy + ih - ih * (0.0 - lo) / (hi - lo)
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, ix, zy, iw, 0.8)
+    let mean: f64 = s.torque_ind_nm
+    let my: f64 = iy + ih - ih * hdClampF((mean - lo) / (hi - lo), 0.0, 1.0)
+    hdColor(d, VZ_GREEN, 0.7)
+    hdRect(d, ix, my, iw, 0.9)
+    let mut px: f64 = ix
+    let mut py: f64 = zy
+    hdColor(d, VZ_CYAN, 1.0)
+    for i in 0 to 121 step 1 {
+        let b: i32 = (i * 3) % VIZ_NB
+        let fx: f64 = ix + iw * (i as f64) / 120.0
+        let fy: f64 = iy + ih - ih * (c.last[VIZ_CH_TQ * VIZ_NB + b] - lo) / (hi - lo)
+        if i > 0 {
+            hdLine(d, px, py, fx, fy, 1.2, HD_CAP_BUTT)
+        }
+        px = fx
+        py = fy
+    }
+    let cx: f64 = ix + iw * (p.theta + 360.0) / 720.0
+    hdColor(d, 0xFFFFFF, 0.8)
+    hdRect(d, cx - 0.5, iy, 1.0, ih)
+    vzText(d, x + w - 3.0, y + 9.0, hdJoin(hdJoin(hdNum(hi, 0), " / "), hdJoin(hdNum(lo, 0), " N M")), 7.0, HD_RIGHT, VZ_FAINT, 1.0)
+}
+
+function pnCell(d: ptr<HudDisplay>, x: f64, y: f64, label: string, value: string, unit: string, col: i32) -> void {
+    vzText(d, x, y, label, 7.0, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, x + 98.0 - 22.0, y + 11.0, value, 10.0, HD_RIGHT, col, 1.0)
+    vzText(d, x + 98.0 - 20.0, y + 11.0, unit, 7.0, HD_LEFT, VZ_FAINT, 1.0)
+}
+
+function pnNumbers(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, y: f64) -> void {
+    let x0: f64 = 10.0
+    let x1: f64 = 120.0
+    let x2: f64 = 230.0
+    let rh: f64 = 22.0
+    pnCell(d, x0, y, "INDICATED TORQUE", hdNum(p.sm[0], 0), "N M", VZ_TEXT)
+    pnCell(d, x0, y + rh, "BRAKE TORQUE", hdNum(p.sm[1], 0), "N M", VZ_TEXT)
+    pnCell(d, x0, y + 2.0 * rh, "POWER", hdNum(p.sm[2], 1), "KW", VZ_TEXT)
+    pnCell(d, x0, y + 3.0 * rh, "BMEP", hdNum(p.sm[3], 2), "BAR", VZ_TEXT)
+    pnCell(d, x0, y + 4.0 * rh, "IMEP", hdNum(p.sm[4], 2), "BAR", VZ_TEXT)
+    pnCell(d, x0, y + 5.0 * rh, "VOL EFFICIENCY", hdNum(p.sm[5] * 100.0, 0), "%", VZ_TEXT)
+    pnCell(d, x1, y, "LAMBDA", hdNum(p.sm[6], 2), "", if s.fuel_cut > 0.5 { VZ_FAINT } else { VZ_TEXT })
+    pnCell(d, x1, y + rh, "SPARK ADVANCE", hdNum(s.spark_adv_deg, 1), "DEG", VZ_AMBER)
+    pnCell(d, x1, y + 2.0 * rh, "EXHAUST TEMP", hdNum(p.sm[7] - 273.15, 0), "C", vzMix(VZ_TEXT, VZ_RED, hdClampF((p.sm[7] - 800.0) / 400.0, 0.0, 1.0)))
+    pnCell(d, x1, y + 3.0 * rh, "MANIFOLD", hdNum(p.sm[8], 0), "KPA", VZ_TEXT)
+    pnCell(d, x1, y + 4.0 * rh, "THROTTLE", hdNum(s.throttle * 100.0, 0), "%", VZ_TEXT)
+    pnCell(d, x1, y + 5.0 * rh, "FUEL FLOW", hdNum(p.sm[9] * 1000.0, 2), "G/S", VZ_TEXT)
+    pnCell(d, x2, y, "BSFC", hdNum(p.sm[10], 0), "G/KWH", VZ_TEXT)
+    pnCell(d, x2, y + rh, "COOLANT", hdNum(s.coolant_c, 0), "C", vzMix(VZ_CYAN, VZ_RED, hdClampF((s.coolant_c - 60.0) / 50.0, 0.0, 1.0)))
+    pnCell(d, x2, y + 2.0 * rh, "OIL", hdNum(s.oil_c, 0), "C", vzMix(VZ_CYAN, VZ_RED, hdClampF((s.oil_c - 60.0) / 70.0, 0.0, 1.0)))
+    pnCell(d, x2, y + 3.0 * rh, "PEAK PRESSURE", hdNum(s.p_max_bar, 0), "BAR", VZ_TEXT)
+    pnCell(d, x2, y + 4.0 * rh, "PUMPING MEP", hdNum(s.pmep_bar, 2), "BAR", VZ_TEXT)
+    # knock lamp
+    let kn: bool = s.knock >= 1.0
+    vzText(d, x2, y + 5.0 * rh, "KNOCK", 7.0, HD_LEFT, VZ_DIM, 1.0)
+    hdColor(d, if kn { VZ_RED } else { VZ_FAINT }, 1.0)
+    hdCircle(d, x2 + 5.0, y + 5.0 * rh + 9.0, 4.0)
+    vzTextB(d, x2 + 76.0, y + 5.0 * rh + 11.0, hdNum(s.knock, 2), 10.0, HD_RIGHT, if kn { VZ_RED } else { VZ_TEXT }, 1.0)
+}
+
+# Header: the rpm with its bar, the rev limiter and the fuel cut state.
+function pnHeader(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, title: string) -> void {
+    vzTextB(d, 10.0, 15.0, title, 9.5, HD_LEFT, VZ_TEXT, 1.0)
+    if p.slow < 1.05 {
+        vzText(d, 64.0, 15.0, "REAL TIME", 7.5, HD_LEFT, VZ_FAINT, 1.0)
+    } else {
+        vzText(d, 64.0, 15.0, hdJoin("SLOW MOTION 1:", hdNum(p.slow, 0)), 7.5, HD_LEFT, VZ_FAINT, 1.0)
+    }
+    vzTextB(d, VIZ_PN_W - 38.0, 15.0, hdNum(p.sm[11], 0), 12.0, HD_RIGHT, VZ_TEXT, 1.0)
+    vzText(d, VIZ_PN_W - 10.0, 15.0, "RPM", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+}
+
+function pnRpmBar(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, y: f64) -> void {
+    let w: f64 = VIZ_PN_W - 20.0
+    let top: f64 = hdMaxF(s.rpm_redline, hdMaxF(s.rpm_limit * 1.05, 2000.0))
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, 10.0, y, w, 4.0)
+    let f: f64 = hdClampF(p.sm[11] / top, 0.0, 1.0)
+    hdColor(d, vzMix(VZ_CYAN, VZ_RED, hdClampF((p.sm[11] - 0.8 * s.rpm_limit) / (0.2 * s.rpm_limit + 1.0), 0.0, 1.0)), 1.0)
+    hdRect(d, 10.0, y, w * f, 4.0)
+    let lx: f64 = 10.0 + w * hdClampF(s.rpm_limit / top, 0.0, 1.0)
+    hdColor(d, VZ_RED, 1.0)
+    hdRect(d, lx - 0.6, y - 2.0, 1.4, 8.0)
+    if s.fuel_cut > 0.5 or s.limiter > 0.5 {
+        hdColor(d, VZ_RED, 1.0)
+        hdRRect(d, VIZ_PN_W - 176.0, 4.0, 66.0, 13.0, 3.0, 0.0)
+        vzTextB(d, VIZ_PN_W - 143.0, 14.0, if s.limiter > 0.5 { "REV LIMIT" } else { "FUEL CUT" }, 7.5, HD_CENTER, 0xFFFFFF, 1.0)
+    }
+}
+
+# ---- electric drive ---------------------------------------------------------------------------------
+
+function pnMotor(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, cx: f64, cy: f64, r: f64) -> void {
+    let w: f64 = s.rpm * 0.10471975511965977
+    let ph: f64 = p.theta * 0.017453292519943295
+    let mt: f64 = hdClampF(sqrt(pnAbs(s.engine_torque_nm) / 300.0), 0.0, 1.0)
+    for i in 0 to 12 step 1 {
+        let a: f64 = (i as f64) * VZ_TAU / 12.0
+        let pulse: f64 = 0.5 + 0.5 * cos(4.0 * (ph - a))
+        hdColor(d, vzMix(VZ_STEEL_DK, if s.engine_torque_nm >= 0.0 { VZ_CYAN } else { VZ_GREEN }, mt * pulse), 1.0)
+        hdArc(d, cx, cy, r, a - 0.2, a + 0.2, r * 0.19, HD_CAP_BUTT)
+    }
+    hdColor(d, 0x161B23, 1.0)
+    hdCircle(d, cx, cy, r * 0.84)
+    hdColor(d, VZ_STEEL_DK, 1.0)
+    hdCircle(d, cx, cy, r * 0.70)
+    for i in 0 to 8 step 1 {
+        let a: f64 = ph + (i as f64) * VZ_TAU / 8.0
+        hdColor(d, if i % 2 == 0 { VZ_RED } else { VZ_BLUE }, 0.95)
+        hdArc(d, cx, cy, r * 0.61, a - 0.30, a + 0.30, r * 0.15, HD_CAP_BUTT)
+    }
+    hdColor(d, VZ_STEEL, 1.0)
+    hdCircle(d, cx, cy, r * 0.22)
+    hdColor(d, 0xE8ECF2, 0.9)
+    hdLine(d, cx, cy, cx + r * 0.2 * sin(ph), cy - r * 0.2 * cos(ph), 1.6, HD_CAP_ROUND)
+}
+
+function pnEff(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hdColor(d, 0x0A0D12, 0.55)
+    hdRect(d, x, y, w, h)
+    vzText(d, x + 3.0, y + 9.0, "EFFICIENCY MAP", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    let ix: f64 = x + 4.0
+    let iy: f64 = y + 14.0
+    let iw: f64 = w - 8.0
+    let ih: f64 = h - 26.0
+    let cw: f64 = iw / (PN_MAPX as f64)
+    let ch: f64 = ih / (PN_MAPY as f64)
+    for jy in 0 to PN_MAPY step 1 {
+        for jx in 0 to PN_MAPX step 1 {
+            let e: f64 = p.effMap[jy * PN_MAPX + jx]
+            let ry: f64 = iy + ih - ch * ((jy as f64) + 1.0)
+            if p.effDone <= jy * PN_MAPX + jx {
+                continue
+            }
+            if e < 0.0 {
+                hdColor(d, VZ_GRID, 0.6)
+            } else {
+                hdColor(d, vzMix(0x2A2F6B, vzMix(VZ_CYAN, VZ_GREEN, hdClampF((e - 0.80) / 0.17, 0.0, 1.0)), hdClampF((e - 0.55) / 0.3, 0.0, 1.0)), 0.95)
+            }
+            hdRect(d, ix + cw * (jx as f64), ry, cw + 0.4, ch + 0.4)
+        }
+    }
+    let w1: f64 = pnAbs(s.rpm) * 0.10471975511965977
+    let ox: f64 = ix + iw * hdClampF(w1 / PN_WMAX, 0.0, 1.0)
+    let oy: f64 = iy + ih - ih * hdClampF(pnAbs(s.engine_torque_nm) / PN_TMAX, 0.0, 1.0)
+    hdColor(d, 0xFFFFFF, 1.0)
+    hdCircle(d, ox, oy, 3.6)
+    hdColor(d, VZ_ORANGE, 1.0)
+    hdCircle(d, ox, oy, 2.2)
+    vzText(d, ix, y + h - 3.0, "0", 7.0, HD_LEFT, VZ_FAINT, 1.0)
+    vzText(d, ix + iw, y + h - 3.0, hdJoin(hdNum(PN_WMAX * 9.549296585513721, 0), " RPM"), 7.0, HD_RIGHT, VZ_FAINT, 1.0)
+    vzText(d, x + w - 3.0, y + 9.0, hdJoin(hdNum(s.motor_eta * 100.0, 1), " %"), 8.0, HD_RIGHT, VZ_TEXT, 1.0)
+}
+
+function pnDq(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hdColor(d, 0x0A0D12, 0.55)
+    hdRect(d, x, y, w, h)
+    vzText(d, x + 3.0, y + 9.0, "DQ CURRENTS", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    let imax: f64 = p.el.pm.imax
+    let cx: f64 = x + 0.62 * w
+    let cy: f64 = y + 0.5 * h + 6.0
+    let r: f64 = hdMinF(0.5 * h - 16.0, 0.55 * w)
+    hdColor(d, VZ_GRID, 1.0)
+    hdLine(d, x + 6.0, cy, x + w - 6.0, cy, 0.8, HD_CAP_BUTT)
+    hdLine(d, cx, y + 14.0, cx, y + h - 6.0, 0.8, HD_CAP_BUTT)
+    hdColor(d, VZ_EDGE, 1.0)
+    hdArc(d, cx, cy, r, 0.0, VZ_TAU, 1.0, HD_CAP_BUTT)
+    # id is negative to the left, iq up
+    let px: f64 = cx + r * s.motor_id_a / imax
+    let py: f64 = cy - r * s.motor_iq_a / imax
+    hdColor(d, VZ_ORANGE, 1.0)
+    hdLine(d, cx, cy, px, py, 1.8, HD_CAP_ROUND)
+    hdCircle(d, px, py, 2.6)
+    vzText(d, x + 4.0, y + h - 14.0, hdJoin("ID ", hdJoin(hdNum(s.motor_id_a, 0), " A")), 7.5, HD_LEFT, VZ_TEXT, 1.0)
+    vzText(d, x + 4.0, y + h - 4.0, hdJoin("IQ ", hdJoin(hdNum(s.motor_iq_a, 0), " A")), 7.5, HD_LEFT, VZ_TEXT, 1.0)
+}
+
+function pnPack(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hdColor(d, 0x0A0D12, 0.55)
+    hdRect(d, x, y, w, h)
+    vzText(d, x + 3.0, y + 9.0, "PACK POWER, LAST 6 S", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    let mut lo: f64 = -20000.0
+    let mut hi: f64 = 20000.0
+    for i in 0 to 120 step 1 {
+        lo = hdMinF(lo, p.powHist[i])
+        hi = hdMaxF(hi, p.powHist[i])
+    }
+    let ix: f64 = x + 4.0
+    let iw: f64 = w - 8.0
+    let iy: f64 = y + 13.0
+    let ih: f64 = h - 16.0
+    let zy: f64 = iy + ih - ih * (0.0 - lo) / (hi - lo)
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, ix, zy, iw, 0.8)
+    let mut px: f64 = ix
+    let mut py: f64 = zy
+    for i in 0 to 120 step 1 {
+        let idx: i32 = (p.powPos + i) % 120
+        let fx: f64 = ix + iw * (i as f64) / 119.0
+        let fy: f64 = iy + ih - ih * (p.powHist[idx] - lo) / (hi - lo)
+        if i > 0 {
+            hdColor(d, if p.powHist[idx] >= 0.0 { VZ_ORANGE } else { VZ_GREEN }, 1.0)
+            hdLine(d, px, py, fx, fy, 1.3, HD_CAP_BUTT)
+        }
+        px = fx
+        py = fy
+    }
+}
+
+function pnElectric(d: ptr<HudDisplay>, p: ptr<VizPanel>, s: ptr<VizState>) -> void {
+    pnHeader(d, p, s, "MOTOR")
+    pnMotor(d, p, s, 90.0, 88.0, 56.0)
+    vzText(d, 190.0, 44.0, "TORQUE", 7.0, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 190.0, 62.0, hdJoin(hdNum(s.engine_torque_nm, 0), " N m"), 16.0, HD_LEFT, VZ_TEXT, 1.0)
+    vzText(d, 190.0, 82.0, "SHAFT POWER", 7.0, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 190.0, 100.0, hdJoin(hdNum(s.engine_power_w / 1000.0, 1), " kW"), 16.0, HD_LEFT, VZ_TEXT, 1.0)
+    vzText(d, 190.0, 120.0, "TORQUE LIMIT AT THIS SPEED", 7.0, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 190.0, 134.0, hdJoin(hdNum(s.motor_torque_limit_nm, 0), " N m"), 10.0, HD_LEFT, VZ_AMBER, 1.0)
+    pnEff(d, p, s, 8.0, 158.0, 216.0, 124.0)
+    pnDq(d, p, s, 230.0, 158.0, 102.0, 124.0)
+    pnPack(d, p, s, 8.0, 290.0, 324.0, 56.0)
+    # numbers
+    let y: f64 = 358.0
+    let rh: f64 = 22.0
+    pnCell(d, 10.0, y, "STATE OF CHARGE", hdNum(s.soc * 100.0, 1), "%", VZ_TEXT)
+    pnCell(d, 10.0, y + rh, "PACK POWER", hdNum(s.battery_power_w / 1000.0, 1), "KW", VZ_TEXT)
+    pnCell(d, 10.0, y + 2.0 * rh, "PACK CURRENT", hdNum(s.battery_current_a, 0), "A", VZ_TEXT)
+    pnCell(d, 10.0, y + 3.0 * rh, "PACK TEMP", hdNum(s.pack_temp_c, 0), "C", VZ_TEXT)
+    pnCell(d, 120.0, y, "DC VOLTAGE", hdNum(s.dc_voltage_v, 0), "V", VZ_TEXT)
+    pnCell(d, 120.0, y + rh, "MOTOR LOSS", hdNum(s.motor_loss_w / 1000.0, 2), "KW", VZ_TEXT)
+    pnCell(d, 120.0, y + 2.0 * rh, "INVERTER LOSS", hdNum(s.inverter_loss_w / 1000.0, 2), "KW", VZ_TEXT)
+    pnCell(d, 120.0, y + 3.0 * rh, "MOTOR TEMP", hdNum(s.motor_temp_c, 0), "C", VZ_TEXT)
+    pnCell(d, 230.0, y, "DRIVE EFFICIENCY", hdNum(s.motor_eta * 100.0, 1), "%", VZ_TEXT)
+    pnCell(d, 230.0, y + rh, "ID", hdNum(s.motor_id_a, 0), "A", VZ_TEXT)
+    pnCell(d, 230.0, y + 2.0 * rh, "IQ", hdNum(s.motor_iq_a, 0), "A", VZ_TEXT)
+    pnCell(d, 230.0, y + 3.0 * rh, "INVERTER TEMP", hdNum(s.inverter_temp_c, 0), "C", VZ_TEXT)
+    # state of charge bar
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, 10.0, y + 4.0 * rh + 4.0, 320.0, 6.0)
+    hdColor(d, vzMix(VZ_RED, VZ_GREEN, hdClampF(s.soc * 2.0, 0.0, 1.0)), 1.0)
+    hdRect(d, 10.0, y + 4.0 * rh + 4.0, 320.0 * hdClampF(s.soc, 0.0, 1.0), 6.0)
+}
+
+# ---- entry point --------------------------------------------------------------------------------------
+
+# Draw the panel. The placement is in px, py, k (see viz.ui). The slide moves it in from the right.
+export function vizDrawEnginePanel(d: ptr<HudDisplay>, s: ptr<VizState>, p: ptr<VizPanel>) -> void {
+    if p.slide <= 0.002 {
+        return
+    }
+    let saveS: f64 = d.s
+    let saveOx: f64 = d.ox
+    let saveOy: f64 = d.oy
+    hdLayoutScale(d, p.k)
+    let ease: f64 = p.slide * p.slide * (3.0 - 2.0 * p.slide)
+    hdOrigin(d, p.px + (1.0 - ease) * (VIZ_PN_W + 40.0), p.py)
+    pnPanelClip(d, p)
+    vzPanel(d, 0.0, 0.0, VIZ_PN_W, VIZ_PN_H, 0.84)
+    if s.is_electric > 0.5 {
+        pnElectric(d, p, s)
+    } else {
+        pnHeader(d, p, s, "ENGINE")
+        pnRpmBar(d, p, s, 20.0)
+        pnCylinders(d, p, s)
+        pnPv(d, p, 8.0, 214.0, 156.0, 98.0)
+        pnPtheta(d, p, 168.0, 214.0, 164.0, 98.0)
+        pnPulse(d, p, s, 8.0, 316.0, 324.0, 46.0)
+        pnNumbers(d, p, s, 370.0)
+    }
+    pnPanelClip(d, p)
+    hdClipReset(d)
+    hdOrigin(d, saveOx, saveOy)
+    d.s = saveS
+}

@@ -1,0 +1,673 @@
+# @module carvis.cv_mesh
+# Indexed triangle mesh with material groups, the smooth normal pass and the mesh checks.
+#
+# A mesh holds positions, normals, a baked ambient occlusion value and two surface parameters (u, v) per
+# vertex, and triangles with a material id. Triangles are sorted by material when the mesh is finalised,
+# so each material is one contiguous range (gStart, gCount). Frame: x forward, y up, z right, metres.
+#
+# Normals follow the angle weighted scheme (Thurmer and Wuthrich, 1998). The normal at a triangle corner is
+# the sum, over every triangle that shares the vertex and lies within the crease angle of this triangle,
+# of that triangle's unit normal times its corner angle. Corners whose normals differ are split into
+# separate vertices, so a panel edge stays sharp and a smooth panel stays smooth.
+
+import carvis.cv_util { cvAllocF32, cvAllocI, cvAbs }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function sqrtf(x: f32) -> f32
+    function acosf(x: f32) -> f32
+    function floorf(x: f32) -> f32
+}
+
+export const CV_BODY: i32 = 0
+export const CV_UNDER: i32 = 1
+export const CV_INTERIOR: i32 = 2
+export const CV_MIRRORGLASS: i32 = 3
+export const CV_TYRE: i32 = 4
+export const CV_RIM: i32 = 5
+export const CV_DISC: i32 = 6
+export const CV_CALIPER: i32 = 7
+export const CV_HUB: i32 = 8
+export const CV_PLATE: i32 = 9
+export const CV_SUSP: i32 = 10
+export const CV_BLUR: i32 = 11
+export const CV_LAMP: i32 = 12
+export const CV_GLASS: i32 = 13
+export const CV_PAINT2: i32 = 14
+export const CV_TRIM: i32 = 15
+export const CV_METAL: i32 = 16
+export const CV_BRAKELAMP: i32 = 17
+export const CV_SIGNAL: i32 = 18
+export const CV_WHEEL_MARK: i32 = 19
+export const CV_NGROUPS: i32 = 20
+
+export struct CvMesh {
+    nv: i32,
+    nt: i32,
+    capV: i32,
+    capT: i32,
+    pos: ptr<f32>,
+    nrm: ptr<f32>,
+    ao: ptr<f32>,
+    par: ptr<f32>,
+    col: ptr<f32>,
+    idx: ptr<i32>,
+    tmat: ptr<i32>,
+    gStart: ptr<i32>,
+    gCount: ptr<i32>
+}
+
+export function cvGroupName(g: i32) -> string {
+    if g == CV_BODY {
+        return "body"
+    }
+    if g == CV_UNDER {
+        return "underbody"
+    }
+    if g == CV_INTERIOR {
+        return "interior"
+    }
+    if g == CV_MIRRORGLASS {
+        return "mirrorglass"
+    }
+    if g == CV_TYRE {
+        return "tyre"
+    }
+    if g == CV_RIM {
+        return "rim"
+    }
+    if g == CV_DISC {
+        return "disc"
+    }
+    if g == CV_CALIPER {
+        return "caliper"
+    }
+    if g == CV_HUB {
+        return "hub"
+    }
+    if g == CV_PLATE {
+        return "plate"
+    }
+    if g == CV_SUSP {
+        return "suspension"
+    }
+    if g == CV_BLUR {
+        return "blurdisc"
+    }
+    if g == CV_LAMP {
+        return "headlamp"
+    }
+    if g == CV_GLASS {
+        return "glass"
+    }
+    if g == CV_PAINT2 {
+        return "paint2"
+    }
+    if g == CV_TRIM {
+        return "trim"
+    }
+    if g == CV_METAL {
+        return "metal"
+    }
+    if g == CV_BRAKELAMP {
+        return "brakelamp"
+    }
+    if g == CV_SIGNAL {
+        return "signal"
+    }
+    return "wheelmark"
+}
+
+export function cvMeshNew(capV: i32, capT: i32) -> ptr<CvMesh> {
+    let m: ptr<CvMesh> = calloc(1, sizeof<CvMesh>()) as ptr<CvMesh>
+    m.nv = 0
+    m.nt = 0
+    m.capV = capV
+    m.capT = capT
+    m.pos = cvAllocF32(capV * 3)
+    m.nrm = cvAllocF32(capV * 3)
+    m.ao = cvAllocF32(capV)
+    m.par = cvAllocF32(capV * 2)
+    m.col = cvAllocF32(capV * 3)
+    m.idx = cvAllocI(capT * 3)
+    m.tmat = cvAllocI(capT)
+    m.gStart = cvAllocI(CV_NGROUPS + 1)
+    m.gCount = cvAllocI(CV_NGROUPS + 1)
+    for i in 0 to capV {
+        m.ao[i] = 1.0
+        m.col[i * 3] = 0.5
+        m.col[i * 3 + 1] = 0.5
+        m.col[i * 3 + 2] = 0.5
+    }
+    return m
+}
+
+export function cvMeshVert(m: ptr<CvMesh>, x: f64, y: f64, z: f64, u: f64, v: f64) -> i32 {
+    let k: i32 = m.nv
+    if k >= m.capV {
+        return m.capV - 1
+    }
+    m.pos[k * 3] = x as f32
+    m.pos[k * 3 + 1] = y as f32
+    m.pos[k * 3 + 2] = z as f32
+    m.par[k * 2] = u as f32
+    m.par[k * 2 + 1] = v as f32
+    m.ao[k] = 1.0
+    m.col[k * 3] = 0.5
+    m.col[k * 3 + 1] = 0.5
+    m.col[k * 3 + 2] = 0.5
+    m.nv = k + 1
+    return k
+}
+
+export function cvMeshTri(m: ptr<CvMesh>, a: i32, b: i32, c: i32, mat: i32) -> void {
+    let t: i32 = m.nt
+    if t >= m.capT {
+        return
+    }
+    m.idx[t * 3] = a
+    m.idx[t * 3 + 1] = b
+    m.idx[t * 3 + 2] = c
+    m.tmat[t] = mat
+    m.nt = t + 1
+}
+
+# Appends a copy of src (all its vertices and triangles) after transforming positions by the rotation r
+# (row major 3x3) and offset (ox, oy, oz). Triangle winding flips when flip is true (for a mirror).
+export function cvMeshAppend(m: ptr<CvMesh>, src: ptr<CvMesh>, r: ptr<f64>, ox: f64, oy: f64, oz: f64, flip: bool) -> void {
+    let base: i32 = m.nv
+    for i in 0 to src.nv {
+        let x: f64 = src.pos[i * 3] as f64
+        let y: f64 = src.pos[i * 3 + 1] as f64
+        let z: f64 = src.pos[i * 3 + 2] as f64
+        let k: i32 = cvMeshVert(m, r[0] * x + r[1] * y + r[2] * z + ox, r[3] * x + r[4] * y + r[5] * z + oy, r[6] * x + r[7] * y + r[8] * z + oz,
+                                src.par[i * 2] as f64, src.par[i * 2 + 1] as f64)
+        m.ao[k] = src.ao[i]
+        m.col[k * 3] = src.col[i * 3]
+        m.col[k * 3 + 1] = src.col[i * 3 + 1]
+        m.col[k * 3 + 2] = src.col[i * 3 + 2]
+    }
+    for t in 0 to src.nt {
+        let a: i32 = base + src.idx[t * 3]
+        let b: i32 = base + src.idx[t * 3 + 1]
+        let c: i32 = base + src.idx[t * 3 + 2]
+        if flip {
+            cvMeshTri(m, a, c, b, src.tmat[t])
+        } else {
+            cvMeshTri(m, a, b, c, src.tmat[t])
+        }
+    }
+}
+
+# Sorts the triangles by material and fills the group ranges.
+export function cvMeshFinalize(m: ptr<CvMesh>) -> void {
+    let nt: i32 = m.nt
+    for g in 0 to CV_NGROUPS + 1 {
+        m.gCount[g] = 0
+        m.gStart[g] = 0
+    }
+    for t in 0 to nt {
+        m.gCount[m.tmat[t]] = m.gCount[m.tmat[t]] + 1
+    }
+    let mut acc: i32 = 0
+    for g in 0 to CV_NGROUPS {
+        m.gStart[g] = acc
+        acc = acc + m.gCount[g]
+    }
+    m.gStart[CV_NGROUPS] = acc
+    let fill: ptr<i32> = cvAllocI(CV_NGROUPS + 1)
+    let ni: ptr<i32> = cvAllocI(nt * 3 + 3)
+    let nm: ptr<i32> = cvAllocI(nt + 1)
+    for t in 0 to nt {
+        let g: i32 = m.tmat[t]
+        let d: i32 = m.gStart[g] + fill[g]
+        fill[g] = fill[g] + 1
+        ni[d * 3] = m.idx[t * 3]
+        ni[d * 3 + 1] = m.idx[t * 3 + 1]
+        ni[d * 3 + 2] = m.idx[t * 3 + 2]
+        nm[d] = g
+    }
+    for t in 0 to nt * 3 {
+        m.idx[t] = ni[t]
+    }
+    for t in 0 to nt {
+        m.tmat[t] = nm[t]
+    }
+}
+
+# Signed volume of the triangles whose material bit is set in mask (bit g selects group g). Positive when
+# the triangles wind counter clockwise seen from outside.
+export function cvMeshVolume(m: ptr<CvMesh>, mask: i32) -> f64 {
+    let mut vol: f64 = 0.0
+    for t in 0 to m.nt {
+        if ((mask >> m.tmat[t]) & 1) == 0 {
+            continue
+        }
+        let a: i32 = m.idx[t * 3]
+        let b: i32 = m.idx[t * 3 + 1]
+        let c: i32 = m.idx[t * 3 + 2]
+        let ax: f64 = m.pos[a * 3] as f64
+        let ay: f64 = m.pos[a * 3 + 1] as f64
+        let az: f64 = m.pos[a * 3 + 2] as f64
+        let bx: f64 = m.pos[b * 3] as f64
+        let by: f64 = m.pos[b * 3 + 1] as f64
+        let bz: f64 = m.pos[b * 3 + 2] as f64
+        let cx: f64 = m.pos[c * 3] as f64
+        let cy: f64 = m.pos[c * 3 + 1] as f64
+        let cz: f64 = m.pos[c * 3 + 2] as f64
+        vol = vol + (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6.0
+    }
+    return vol
+}
+
+# Flips every triangle selected by the mask.
+export function cvMeshFlipGroup(m: ptr<CvMesh>, mask: i32) -> void {
+    for t in 0 to m.nt {
+        if ((mask >> m.tmat[t]) & 1) == 0 {
+            continue
+        }
+        let b: i32 = m.idx[t * 3 + 1]
+        m.idx[t * 3 + 1] = m.idx[t * 3 + 2]
+        m.idx[t * 3 + 2] = b
+    }
+}
+
+# Flips the selected triangles when their signed volume is negative. Returns true when it flipped.
+export function cvMeshFixWinding(m: ptr<CvMesh>, mask: i32) -> bool {
+    if cvMeshVolume(m, mask) < 0.0 {
+        cvMeshFlipGroup(m, mask)
+        return true
+    }
+    return false
+}
+
+# Signed volume of the triangle range t0 to t1 (before finalising). Used to orient one solid at a time.
+export function cvMeshRangeFix(m: ptr<CvMesh>, t0: i32, t1: i32) -> void {
+    let mut vol: f64 = 0.0
+    for t in t0 to t1 {
+        let a: i32 = m.idx[t * 3]
+        let b: i32 = m.idx[t * 3 + 1]
+        let c: i32 = m.idx[t * 3 + 2]
+        let ax: f64 = m.pos[a * 3] as f64
+        let ay: f64 = m.pos[a * 3 + 1] as f64
+        let az: f64 = m.pos[a * 3 + 2] as f64
+        let bx: f64 = m.pos[b * 3] as f64
+        let by: f64 = m.pos[b * 3 + 1] as f64
+        let bz: f64 = m.pos[b * 3 + 2] as f64
+        let cx: f64 = m.pos[c * 3] as f64
+        let cy: f64 = m.pos[c * 3 + 1] as f64
+        let cz: f64 = m.pos[c * 3 + 2] as f64
+        vol = vol + (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6.0
+    }
+    if vol < 0.0 {
+        for t in t0 to t1 {
+            let b: i32 = m.idx[t * 3 + 1]
+            m.idx[t * 3 + 1] = m.idx[t * 3 + 2]
+            m.idx[t * 3 + 2] = b
+        }
+    }
+}
+
+export function cvBit(g: i32) -> i32 {
+    return 1 << g
+}
+
+# ---- smooth normals -----------------------------------------------------------------------------------
+
+# Unit face normals into fn (3 per triangle). Returns nothing. Triangles with no area get a zero normal.
+function cvFaceNormals(m: ptr<CvMesh>, fn: ptr<f32>) -> void {
+    for t in 0 to m.nt {
+        let a: i32 = m.idx[t * 3]
+        let b: i32 = m.idx[t * 3 + 1]
+        let c: i32 = m.idx[t * 3 + 2]
+        let e1x: f32 = m.pos[b * 3] - m.pos[a * 3]
+        let e1y: f32 = m.pos[b * 3 + 1] - m.pos[a * 3 + 1]
+        let e1z: f32 = m.pos[b * 3 + 2] - m.pos[a * 3 + 2]
+        let e2x: f32 = m.pos[c * 3] - m.pos[a * 3]
+        let e2y: f32 = m.pos[c * 3 + 1] - m.pos[a * 3 + 1]
+        let e2z: f32 = m.pos[c * 3 + 2] - m.pos[a * 3 + 2]
+        let nx: f32 = e1y * e2z - e1z * e2y
+        let ny: f32 = e1z * e2x - e1x * e2z
+        let nz: f32 = e1x * e2y - e1y * e2x
+        let l: f32 = sqrtf(nx * nx + ny * ny + nz * nz)
+        if l > 1.0e-14 {
+            fn[t * 3] = nx / l
+            fn[t * 3 + 1] = ny / l
+            fn[t * 3 + 2] = nz / l
+        } else {
+            fn[t * 3] = 0.0
+            fn[t * 3 + 1] = 0.0
+            fn[t * 3 + 2] = 0.0
+        }
+    }
+}
+
+# Interior angle of triangle t at corner k.
+function cvCornerAngle(m: ptr<CvMesh>, t: i32, k: i32) -> f32 {
+    let i0: i32 = m.idx[t * 3 + k]
+    let i1: i32 = m.idx[t * 3 + (k + 1) % 3]
+    let i2: i32 = m.idx[t * 3 + (k + 2) % 3]
+    let ax: f32 = m.pos[i1 * 3] - m.pos[i0 * 3]
+    let ay: f32 = m.pos[i1 * 3 + 1] - m.pos[i0 * 3 + 1]
+    let az: f32 = m.pos[i1 * 3 + 2] - m.pos[i0 * 3 + 2]
+    let bx: f32 = m.pos[i2 * 3] - m.pos[i0 * 3]
+    let by: f32 = m.pos[i2 * 3 + 1] - m.pos[i0 * 3 + 1]
+    let bz: f32 = m.pos[i2 * 3 + 2] - m.pos[i0 * 3 + 2]
+    let la: f32 = sqrtf(ax * ax + ay * ay + az * az)
+    let lb: f32 = sqrtf(bx * bx + by * by + bz * bz)
+    if la < 1.0e-12 or lb < 1.0e-12 {
+        return 0.0
+    }
+    let mut d: f32 = (ax * bx + ay * by + az * bz) / (la * lb)
+    if d > 1.0 {
+        d = 1.0
+    }
+    if d < -1.0 {
+        d = -1.0
+    }
+    return acosf(d)
+}
+
+# Removes triangles with no area, keeping the order, and refreshes the group ranges.
+export function cvMeshDropDegenerate(m: ptr<CvMesh>) -> i32 {
+    let mut w: i32 = 0
+    for t in 0 to m.nt {
+        let a: i32 = m.idx[t * 3]
+        let b: i32 = m.idx[t * 3 + 1]
+        let c: i32 = m.idx[t * 3 + 2]
+        let e1x: f64 = (m.pos[b * 3] - m.pos[a * 3]) as f64
+        let e1y: f64 = (m.pos[b * 3 + 1] - m.pos[a * 3 + 1]) as f64
+        let e1z: f64 = (m.pos[b * 3 + 2] - m.pos[a * 3 + 2]) as f64
+        let e2x: f64 = (m.pos[c * 3] - m.pos[a * 3]) as f64
+        let e2y: f64 = (m.pos[c * 3 + 1] - m.pos[a * 3 + 1]) as f64
+        let e2z: f64 = (m.pos[c * 3 + 2] - m.pos[a * 3 + 2]) as f64
+        let nx: f64 = e1y * e2z - e1z * e2y
+        let ny: f64 = e1z * e2x - e1x * e2z
+        let nz: f64 = e1x * e2y - e1y * e2x
+        if a == b or b == c or a == c or nx * nx + ny * ny + nz * nz < 1.0e-18 {
+            continue
+        }
+        m.idx[w * 3] = a
+        m.idx[w * 3 + 1] = b
+        m.idx[w * 3 + 2] = c
+        m.tmat[w] = m.tmat[t]
+        w = w + 1
+    }
+    let dropped: i32 = m.nt - w
+    m.nt = w
+    for g in 0 to CV_NGROUPS + 1 {
+        m.gCount[g] = 0
+    }
+    for t in 0 to w {
+        m.gCount[m.tmat[t]] = m.gCount[m.tmat[t]] + 1
+    }
+    let mut acc: i32 = 0
+    for g in 0 to CV_NGROUPS {
+        m.gStart[g] = acc
+        acc = acc + m.gCount[g]
+    }
+    m.gStart[CV_NGROUPS] = acc
+    return dropped
+}
+
+# Computes vertex normals with the crease angle in degrees. Vertices whose corners disagree are split, so
+# the vertex count may grow (the mesh must have room: capV is raised when needed).
+export function cvMeshNormals(m: ptr<CvMesh>, creaseDeg: f64) -> void {
+    cvMeshDropDegenerate(m)
+    let nt: i32 = m.nt
+    let nv0: i32 = m.nv
+    let cosCrease: f32 = cos(creaseDeg * 0.017453292519943295) as f32
+    let fn: ptr<f32> = cvAllocF32(nt * 3 + 3)
+    cvFaceNormals(m, fn)
+    # corner lists per vertex
+    let cnt: ptr<i32> = cvAllocI(nv0 + 2)
+    for c in 0 to nt * 3 {
+        cnt[m.idx[c] + 1] = cnt[m.idx[c] + 1] + 1
+    }
+    for v in 0 to nv0 {
+        cnt[v + 1] = cnt[v + 1] + cnt[v]
+    }
+    let fillc: ptr<i32> = cvAllocI(nv0 + 1)
+    let corners: ptr<i32> = cvAllocI(nt * 3 + 3)
+    for c in 0 to nt * 3 {
+        let v: i32 = m.idx[c]
+        corners[cnt[v] + fillc[v]] = c
+        fillc[v] = fillc[v] + 1
+    }
+    let ang: ptr<f32> = cvAllocF32(nt * 3 + 3)
+    for t in 0 to nt {
+        for k in 0 to 3 {
+            ang[t * 3 + k] = cvCornerAngle(m, t, k)
+        }
+    }
+    let cn: ptr<f32> = cvAllocF32(nt * 9 + 9)
+    for t in 0 to nt {
+        for k in 0 to 3 {
+            let v: i32 = m.idx[t * 3 + k]
+            let fx: f32 = fn[t * 3]
+            let fy: f32 = fn[t * 3 + 1]
+            let fz: f32 = fn[t * 3 + 2]
+            let mut sx: f32 = 0.0
+            let mut sy: f32 = 0.0
+            let mut sz: f32 = 0.0
+            for q in cnt[v] to cnt[v + 1] {
+                let c2: i32 = corners[q]
+                let t2: i32 = c2 / 3
+                let d: f32 = fx * fn[t2 * 3] + fy * fn[t2 * 3 + 1] + fz * fn[t2 * 3 + 2]
+                if d >= cosCrease {
+                    sx = sx + fn[t2 * 3] * ang[c2]
+                    sy = sy + fn[t2 * 3 + 1] * ang[c2]
+                    sz = sz + fn[t2 * 3 + 2] * ang[c2]
+                }
+            }
+            let l: f32 = sqrtf(sx * sx + sy * sy + sz * sz)
+            if l > 1.0e-12 {
+                cn[(t * 3 + k) * 3] = sx / l
+                cn[(t * 3 + k) * 3 + 1] = sy / l
+                cn[(t * 3 + k) * 3 + 2] = sz / l
+            } else {
+                cn[(t * 3 + k) * 3] = fx
+                cn[(t * 3 + k) * 3 + 1] = fy
+                cn[(t * 3 + k) * 3 + 2] = fz
+            }
+        }
+    }
+    # split: up to 8 distinct normals per original vertex
+    let newCap: i32 = nv0 * 3 + 64
+    let pos2: ptr<f32> = cvAllocF32(newCap * 3)
+    let nrm2: ptr<f32> = cvAllocF32(newCap * 3)
+    let ao2: ptr<f32> = cvAllocF32(newCap)
+    let par2: ptr<f32> = cvAllocF32(newCap * 2)
+    let col2: ptr<f32> = cvAllocF32(newCap * 3)
+    for v in 0 to nv0 {
+        col2[v * 3] = m.col[v * 3]
+        col2[v * 3 + 1] = m.col[v * 3 + 1]
+        col2[v * 3 + 2] = m.col[v * 3 + 2]
+        pos2[v * 3] = m.pos[v * 3]
+        pos2[v * 3 + 1] = m.pos[v * 3 + 1]
+        pos2[v * 3 + 2] = m.pos[v * 3 + 2]
+        ao2[v] = m.ao[v]
+        par2[v * 2] = m.par[v * 2]
+        par2[v * 2 + 1] = m.par[v * 2 + 1]
+    }
+    let slotId: ptr<i32> = cvAllocI(8)
+    let mut nv: i32 = nv0
+    for v in 0 to nv0 {
+        let mut ns: i32 = 0
+        for q in cnt[v] to cnt[v + 1] {
+            let c: i32 = corners[q]
+            let x: f32 = cn[c * 3]
+            let y: f32 = cn[c * 3 + 1]
+            let z: f32 = cn[c * 3 + 2]
+            let mut found: i32 = -1
+            for s in 0 to ns {
+                let id: i32 = slotId[s]
+                if x * nrm2[id * 3] + y * nrm2[id * 3 + 1] + z * nrm2[id * 3 + 2] > 0.9995 {
+                    found = id
+                    break
+                }
+            }
+            if found < 0 {
+                if ns == 0 {
+                    found = v
+                    slotId[0] = v
+                    ns = 1
+                    nrm2[v * 3] = x
+                    nrm2[v * 3 + 1] = y
+                    nrm2[v * 3 + 2] = z
+                } else {
+                    if ns < 8 and nv < newCap {
+                        found = nv
+                        nv = nv + 1
+                        pos2[found * 3] = m.pos[v * 3]
+                        pos2[found * 3 + 1] = m.pos[v * 3 + 1]
+                        pos2[found * 3 + 2] = m.pos[v * 3 + 2]
+                        ao2[found] = m.ao[v]
+                        par2[found * 2] = m.par[v * 2]
+                        par2[found * 2 + 1] = m.par[v * 2 + 1]
+                        col2[found * 3] = m.col[v * 3]
+                        col2[found * 3 + 1] = m.col[v * 3 + 1]
+                        col2[found * 3 + 2] = m.col[v * 3 + 2]
+                        slotId[ns] = found
+                        ns = ns + 1
+                        nrm2[found * 3] = x
+                        nrm2[found * 3 + 1] = y
+                        nrm2[found * 3 + 2] = z
+                    } else {
+                        found = slotId[0]
+                    }
+                }
+            }
+            m.idx[c] = found
+        }
+    }
+    m.pos = pos2
+    m.nrm = nrm2
+    m.ao = ao2
+    m.par = par2
+    m.col = col2
+    m.nv = nv
+    m.capV = newCap
+}
+
+# ---- checks -------------------------------------------------------------------------------------------
+
+# Assigns every vertex the lowest index of a vertex at the same position (within tol metres).
+export function cvMeshWeldIds(m: ptr<CvMesh>, tol: f64, ids: ptr<i32>) -> i32 {
+    let nv: i32 = m.nv
+    let cap: i32 = nv * 2 + 7
+    let table: ptr<i32> = cvAllocI(cap)
+    for i in 0 to cap {
+        table[i] = -1
+    }
+    let mut unique: i32 = 0
+    for i in 0 to nv {
+        let qx: i64 = floorf(((m.pos[i * 3] as f64) / tol) as f32 + 0.5) as i64
+        let qy: i64 = floorf(((m.pos[i * 3 + 1] as f64) / tol) as f32 + 0.5) as i64
+        let qz: i64 = floorf(((m.pos[i * 3 + 2] as f64) / tol) as f32 + 0.5) as i64
+        let mut h: i64 = (qx * 73856093) ^ (qy * 19349663) ^ (qz * 83492791)
+        if h < 0 {
+            h = 0 - h
+        }
+        let mut s: i32 = (h % (cap as i64)) as i32
+        let mut found: i32 = -1
+        while table[s] >= 0 {
+            let j: i32 = table[s]
+            let dx: f64 = (m.pos[i * 3] - m.pos[j * 3]) as f64
+            let dy: f64 = (m.pos[i * 3 + 1] - m.pos[j * 3 + 1]) as f64
+            let dz: f64 = (m.pos[i * 3 + 2] - m.pos[j * 3 + 2]) as f64
+            if cvAbs(dx) < tol and cvAbs(dy) < tol and cvAbs(dz) < tol {
+                found = j
+                break
+            }
+            s = s + 1
+            if s >= cap {
+                s = 0
+            }
+        }
+        if found < 0 {
+            table[s] = i
+            ids[i] = i
+            unique = unique + 1
+        } else {
+            ids[i] = found
+        }
+    }
+    return unique
+}
+
+# Counts the edges of the selected groups (a bit mask) that are not shared by exactly two triangles, after
+# welding vertices at the same position. Zero means the selection is a closed manifold surface.
+export function cvMeshOpenEdges(m: ptr<CvMesh>, mask: i32) -> i32 {
+    let ids: ptr<i32> = cvAllocI(m.nv + 1)
+    cvMeshWeldIds(m, 1.0e-5, ids)
+    let nt: i32 = m.nt
+    let cap: i32 = nt * 6 + 11
+    let keys: ptr<i64> = calloc(cap as i64, 8) as ptr<i64>
+    let cnts: ptr<i32> = cvAllocI(cap)
+    for i in 0 to cap {
+        keys[i] = -1
+    }
+    for t in 0 to nt {
+        if ((mask >> m.tmat[t]) & 1) == 0 {
+            continue
+        }
+        for k in 0 to 3 {
+            let a: i32 = ids[m.idx[t * 3 + k]]
+            let b: i32 = ids[m.idx[t * 3 + (k + 1) % 3]]
+            if a == b {
+                continue
+            }
+            let mut lo: i32 = a
+            let mut hi: i32 = b
+            if lo > hi {
+                lo = b
+                hi = a
+            }
+            let key: i64 = (lo as i64) * 4194304 + (hi as i64)
+            let mut s: i32 = (key % (cap as i64)) as i32
+            while keys[s] >= 0 and keys[s] != key {
+                s = s + 1
+                if s >= cap {
+                    s = 0
+                }
+            }
+            keys[s] = key
+            cnts[s] = cnts[s] + 1
+        }
+    }
+    let mut open: i32 = 0
+    for s in 0 to cap {
+        if keys[s] >= 0 and cnts[s] != 2 {
+            open = open + 1
+        }
+    }
+    return open
+}
+
+# Bounding box of the vertices used by the selected groups: out = minx, miny, minz, maxx, maxy, maxz.
+export function cvMeshGroupBounds(m: ptr<CvMesh>, mask: i32, out: ptr<f64>) -> void {
+    out[0] = 1.0e9
+    out[1] = 1.0e9
+    out[2] = 1.0e9
+    out[3] = -1.0e9
+    out[4] = -1.0e9
+    out[5] = -1.0e9
+    for t in 0 to m.nt {
+        if ((mask >> m.tmat[t]) & 1) == 0 {
+            continue
+        }
+        for k in 0 to 3 {
+            let v: i32 = m.idx[t * 3 + k]
+            for a in 0 to 3 {
+                let x: f64 = m.pos[v * 3 + a] as f64
+                if x < out[a] {
+                    out[a] = x
+                }
+                if x > out[3 + a] {
+                    out[3 + a] = x
+                }
+            }
+        }
+    }
+}

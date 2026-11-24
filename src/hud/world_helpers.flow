@@ -1,0 +1,62 @@
+# @module hud.world_helpers
+# Heads-up display helpers. Text goes through gfx_text_ex at native pixel sizes, so on a Retina
+# framebuffer every glyph is drawn at full resolution. Numbers are formatted into a ring of fixed
+# buffers, so nothing is allocated per frame.
+
+import "stdlib/gfx.flow"
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function snprintf(buf: ptr<i8>, n: i64, fmt: string, v: f64) -> i32
+}
+
+const WH_RING: i32 = 96
+const WH_BUF: i32 = 40
+
+let mut wh_pool: ptr<u8> = null
+let mut wh_next: i32 = 0
+
+# A number as text with the given number of decimals. The result is valid for the next 96 calls.
+export function whNum(v: f64, decimals: i32) -> string {
+    if wh_pool == null {
+        wh_pool = calloc((WH_RING * WH_BUF) as i64, 1) as ptr<u8>
+    }
+    let b: ptr<u8> = &wh_pool[wh_next * WH_BUF]
+    wh_next = (wh_next + 1) % WH_RING
+    if decimals <= 0 {
+        snprintf(b as ptr<i8>, WH_BUF as i64, "%.0f", v)
+    } elif decimals == 1 {
+        snprintf(b as ptr<i8>, WH_BUF as i64, "%.1f", v)
+    } elif decimals == 2 {
+        snprintf(b as ptr<i8>, WH_BUF as i64, "%.2f", v)
+    } else {
+        snprintf(b as ptr<i8>, WH_BUF as i64, "%.3f", v)
+    }
+    return b as string
+}
+
+export function whRgb(r: i32, g: i32, b: i32) -> i32 {
+    return (r << 16) | (g << 8) | b
+}
+
+# A label and a value on one baseline. Returns the x after the value.
+export function whPair(g: Gfx, x: i32, base: i32, label: string, value: string, size: i32, lc: i32, vc: i32) -> i32 {
+    let w1: i32 = gfx_text_ex(g, x, base, label, size, lc, TEXT_REGULAR)
+    let w2: i32 = gfx_text_ex(g, x + w1 + size / 3, base, value, size, vc, TEXT_SEMIBOLD | TEXT_TABULAR)
+    return x + w1 + size / 3 + w2
+}
+
+export function whBar(g: Gfx, x: i32, y: i32, w: i32, h: i32, frac: f64, r: i32, gr: i32, b: i32) -> void {
+    gfx_fill_rect(g, x, y, w, h, 30, 34, 44)
+    let mut f: f64 = frac
+    if f < 0.0 {
+        f = 0.0
+    }
+    if f > 1.0 {
+        f = 1.0
+    }
+    let fw: i32 = (f * (w as f64)) as i32
+    if fw > 0 {
+        gfx_fill_rect(g, x, y, fw, h, r, gr, b)
+    }
+}

@@ -1,0 +1,234 @@
+# @module carvis.cv_stage
+# A headless stage for stills: the world renderer with the car on the plain at the origin, a camera orbit
+# and a PPM writer. Used by the examples and tests of carvis. It sets no window and opens no gfx.
+
+import world.terrain { wtHeight }
+import world.scene { wscInit, wscSetDetail, wscBegin, wscFinish }
+import world.weather { wwSet }
+import render.raster { rr_init, rr_set_size, rr_set_post, rr_write_ppm, rr_out_ptr, rr_set_light, rr_stage_ms, rr_now_ms, rr_set_camera, rr_set_sky, rr_set_fog, rr_set_haze, rr_begin, rr_render, rr_resolve, rr_add_soup, rr_pack_rgb }
+import vehicle.vmath { Vec3d, vec }
+import vehicle.hifi { HvState, HvParams }
+import carvis.cv_model { CvModel }
+import carvis.cv_render { CvView, CvLights, CvPaint, cvDrawCar }
+
+let mut cs_ready: bool = false
+let mut cs_neutral: bool = false
+let mut cs_gpos: ptr<f32> = null
+let mut cs_gcol: ptr<u32> = null
+let mut cs_gidx: ptr<i32> = null
+
+# Starts the neutral stage: the car on a flat plane of constant colour under a constant sky, with no terrain,
+# trees or objects. Used by the tests, so they measure the car and not the world behind it. It does not load
+# the world.
+export function cvStageInitNeutral() -> bool {
+    if cs_ready {
+        return true
+    }
+    if !rr_init(5120, 2880, 0) {
+        return false
+    }
+    cs_neutral = true
+    cs_ready = true
+    return true
+}
+
+# Draws the neutral frame: ground plane at y = 0, constant sky, one sun. night darkens sky and light.
+function cvNeutralFrame(m: ptr<CvModel>, s: HvState, l: CvLights, p: CvPaint, cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, fov: f64, night: bool, w: i32, h: i32, car: bool) -> i32 {
+    rr_set_size(w, h)
+    rr_set_post(1, 0.12)
+    rr_set_camera(cy, dx, dy, dz, fov * 0.017453292519943295, 0.25, 4000.0)
+    let mut lx: f64 = 0.3
+    let mut ly: f64 = 0.9
+    let mut lz: f64 = 0.2
+    if cs_sunOn {
+        lx = cs_sx
+        ly = cs_sy
+        lz = cs_sz
+    }
+    if night {
+        rr_set_light(lx, ly, lz, 0.0, 0.0, 0.0, 0.04, 0.05, 0.09)
+        rr_set_sky(0.02, 0.03, 0.07, 0.04, 0.05, 0.09, 0.0)
+    } else {
+        rr_set_light(lx, ly, lz, 1.1, 1.0, 0.9, 0.3, 0.32, 0.38)
+        rr_set_sky(0.25, 0.45, 0.85, 0.7, 0.8, 0.92, 1.0)
+    }
+    rr_set_fog(0.0, 5000.0)
+    rr_set_haze(1.0e9, 2.0e9)
+    rr_begin()
+    if cs_gpos == null {
+        cs_gpos = calloc(300, 4) as ptr<f32>
+        cs_gcol = calloc(100, 4) as ptr<u32>
+        cs_gidx = calloc(300, 4) as ptr<i32>
+    }
+    # a 6 by 6 grid of 100 m cells, so no cell reaches behind the camera by much
+    let mut nv: i32 = 0
+    for i in 0 to 7 {
+        for j in 0 to 7 {
+            cs_gpos[nv * 3] = ((((i - 3) * 100) as f64) - 50.0 - cx) as f32
+            cs_gpos[nv * 3 + 1] = 0.0
+            cs_gpos[nv * 3 + 2] = ((((j - 3) * 100) as f64) - 50.0 - cz) as f32
+            cs_gcol[nv] = rr_pack_rgb(0.62, 0.62, 0.64)
+            nv = nv + 1
+        }
+    }
+    let mut nt: i32 = 0
+    for i in 0 to 6 {
+        for j in 0 to 6 {
+            let a: i32 = i * 7 + j
+            cs_gidx[nt * 3] = a
+            cs_gidx[nt * 3 + 1] = a + 1
+            cs_gidx[nt * 3 + 2] = a + 8
+            cs_gidx[nt * 3 + 3] = a
+            cs_gidx[nt * 3 + 4] = a + 8
+            cs_gidx[nt * 3 + 5] = a + 7
+            nt = nt + 2
+        }
+    }
+    rr_add_soup(cs_gpos, cs_gcol, cs_gidx, nv, nt, true, 0)
+    let mut tris: i32 = 0
+    if car {
+        tris = cvDrawCar(m, s, CvView { camX: cx, camY: cy, camZ: cz }, l, p)
+    }
+    rr_render()
+    rr_resolve(w, h)
+    return tris
+}
+
+extern { function calloc(n: i64, size: i64) -> ptr<void> }
+let mut cs_aimX: f64 = 0.0
+let mut cs_sunOn: bool = false
+let mut cs_sx: f64 = 0.3
+let mut cs_sy: f64 = 0.9
+let mut cs_sz: f64 = 0.0
+
+# Moves the point the camera looks at along the car by x metres (0 is the car centre).
+export function cvStageAimX(x: f64) -> void {
+    cs_aimX = x
+}
+
+export function cvStageInit() -> bool {
+    if cs_ready {
+        return true
+    }
+    if !wscInit() {
+        return false
+    }
+    wwSet(0, true)
+    cs_ready = true
+    return true
+}
+
+# Camera at angle ang (degrees round the car, 0 is the front) at distance dist and height hgt above the car,
+# aimed at the car centre plus aimY. Draws frames times so streaming settles, then writes the PPM when a path
+# is given. fov in degrees. When car is false the world is drawn without the car (for masks).
+export function cvStageRender(m: ptr<CvModel>, s: HvState, l: CvLights, p: CvPaint, ang: f64, dist: f64, hgt: f64, aimY: f64, fov: f64, hours: f64, w: i32, h: i32, car: bool, path: string) -> i32 {
+    let a: f64 = ang * 0.017453292519943295
+    let ax: f64 = s.position.x + cs_aimX
+    let cx: f64 = ax + dist * cos(a)
+    let cz: f64 = s.position.z + dist * sin(a)
+    let cy: f64 = s.position.y + hgt
+    let mut dx: f64 = ax - cx
+    let mut dy: f64 = s.position.y + aimY - cy
+    let mut dz: f64 = s.position.z - cz
+    let ln: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+    dx = dx / ln
+    dy = dy / ln
+    dz = dz / ln
+    let mut tris: i32 = 0
+    if cs_neutral {
+        tris = cvNeutralFrame(m, s, l, p, cx, cy, cz, dx, dy, dz, fov, hours > 19.0 or hours < 5.0, w, h, car)
+        if path != "" {
+            rr_write_ppm(path, w, h)
+        }
+        return tris
+    }
+    rr_set_size(w, h)
+    rr_set_post(1, 0.12)
+    wscSetDetail(3.0, 3000.0, 130.0, 1000.0)
+    for k in 0 to 3 {
+        wscBegin(cx, cy, cz, dx, dy, dz, fov, hours, 400, 60)
+        if cs_sunOn {
+            rr_set_light(cs_sx, cs_sy, cs_sz, 1.1, 1.0, 0.9, 0.3, 0.32, 0.38)
+        }
+        if car {
+            tris = cvDrawCar(m, s, CvView { camX: cx, camY: cy, camZ: cz }, l, p)
+        }
+        wscFinish(w, h)
+    }
+    if path != "" {
+        rr_write_ppm(path, w, h)
+    }
+    return tris
+}
+
+export function cvStageShot(m: ptr<CvModel>, s: HvState, l: CvLights, p: CvPaint, ang: f64, dist: f64, hgt: f64, aimY: f64, fov: f64, hours: f64, w: i32, h: i32, path: string) -> i32 {
+    return cvStageRender(m, s, l, p, ang, dist, hgt, aimY, fov, hours, w, h, true, path)
+}
+
+# Forces the sun direction (to the sun, unit) in later renders. Used by the symmetry and lighting tests.
+export function cvStageSun(on: bool, x: f64, y: f64, z: f64) -> void {
+    cs_sunOn = on
+    cs_sx = x
+    cs_sy = y
+    cs_sz = z
+}
+
+# Pointer to the resolved RGB bytes of the last frame (w by h by 3).
+export function cvStagePixels() -> ptr<u8> {
+    return rr_out_ptr()
+}
+
+# Best wall time in ms of the world with the car and the same frame without it, after warm up:
+# out[0] with the car, out[1] without. The difference is the cost of the car pass and the shadow.
+export function cvStageCost(m: ptr<CvModel>, s: HvState, l: CvLights, p: CvPaint, ang: f64, dist: f64, hgt: f64, w: i32, h: i32, n: i32, out: ptr<f64>) -> void {
+    if !cs_neutral {
+        rr_set_size(w, h)
+        rr_set_post(1, 0.12)
+        wscSetDetail(3.0, 3000.0, 130.0, 1000.0)
+    }
+    let a: f64 = ang * 0.017453292519943295
+    let cx: f64 = s.position.x + dist * cos(a)
+    let cz: f64 = s.position.z + dist * sin(a)
+    let cy: f64 = s.position.y + hgt
+    let mut dx: f64 = s.position.x - cx
+    let mut dy: f64 = s.position.y + 0.15 - cy
+    let mut dz: f64 = s.position.z - cz
+    let ln: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+    dx = dx / ln
+    dy = dy / ln
+    dz = dz / ln
+    for pass in 0 to 2 {
+        let mut best: f64 = 1.0e9
+        for k in 0 to n + 6 {
+            let t0: f64 = rr_now_ms()
+            if cs_neutral {
+                cvNeutralFrame(m, s, l, p, cx, cy, cz, dx, dy, dz, 45.0, false, w, h, pass == 0)
+            } else {
+                wscBegin(cx, cy, cz, dx, dy, dz, 45.0, 12.0, 400, 60)
+                if pass == 0 {
+                    cvDrawCar(m, s, CvView { camX: cx, camY: cy, camZ: cz }, l, p)
+                }
+                wscFinish(w, h)
+            }
+            let t1: f64 = rr_now_ms() - t0
+            if k >= 6 and t1 < best {
+                best = t1
+            }
+        }
+        out[pass] = best
+    }
+}
+
+# The state of a car at rest on the plain at (x, z) with the given yaw, with the wheel centres at the model
+# design positions (spec of the model) instead of those of the saloon preset.
+export function cvRestAt(base: HvState, m: ptr<CvModel>, x: f64, z: f64, cgHeight: f64) -> HvState {
+    let mut s: HvState = base
+    let gy: f64 = wtHeight(x, z)
+    s.position = vec(x, gy + cgHeight, z)
+    let sp: f64 = m.spec.track * 0.5
+    s.c0.pose.wc = vec(m.spec.xFront, m.spec.hubY, 0.0 - sp)
+    s.c1.pose.wc = vec(m.spec.xFront, m.spec.hubY, sp)
+    s.c2.pose.wc = vec(m.spec.xRear, m.spec.hubY, 0.0 - sp)
+    s.c3.pose.wc = vec(m.spec.xRear, m.spec.hubY, sp)
+    return s
+}

@@ -1,0 +1,198 @@
+# @module carvis.cv_ao
+# Ambient occlusion baked into the vertices of a mesh at load or bake time.
+#
+# Method: hemisphere sampling against a coarse occupancy grid. The grid is filled from a low detail copy of
+# the body (triangle surfaces sampled every 3 cm into cells of 6 cm) and from the four tyres (solid
+# cylinders). Each vertex casts 16 cosine weighted rays from a point lifted along its normal by 7 cm,
+# steps through the grid to 1.4 m, and counts the rays that hit an occupied cell or the ground plane. The
+# stored value is 1 minus 0.88 times the hit fraction, so a fully open vertex keeps 1. The grid is coarse on
+# purpose: it finds the large occlusion (under the body, inside the arches, under the roof edge, behind the
+# bumpers) and misses panel gaps and fine creases.
+
+import carvis.cv_util { cvAllocF, cvAllocI, cvAbs, cvMin, cvMax }
+import carvis.cv_mesh { CvMesh }
+import carvis.cv_spec { CvSpec }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+const AO_CELL: f64 = 0.06
+const AO_RAYS: i32 = 16
+
+struct CvGrid {
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    cells: ptr<u8>
+}
+
+function aoIdx(g: ptr<CvGrid>, i: i32, j: i32, k: i32) -> i32 {
+    return (i * g.ny + j) * g.nz + k
+}
+
+function aoMark(g: ptr<CvGrid>, x: f64, y: f64, z: f64) -> void {
+    let i: i32 = ((x - g.x0) / AO_CELL) as i32
+    let j: i32 = ((y - g.y0) / AO_CELL) as i32
+    let k: i32 = ((z - g.z0) / AO_CELL) as i32
+    if i < 0 or j < 0 or k < 0 or i >= g.nx or j >= g.ny or k >= g.nz {
+        return
+    }
+    g.cells[aoIdx(g, i, j, k)] = 1
+}
+
+function aoHit(g: ptr<CvGrid>, x: f64, y: f64, z: f64) -> bool {
+    let i: i32 = ((x - g.x0) / AO_CELL) as i32
+    let j: i32 = ((y - g.y0) / AO_CELL) as i32
+    let k: i32 = ((z - g.z0) / AO_CELL) as i32
+    if i < 0 or j < 0 or k < 0 or i >= g.nx or j >= g.ny or k >= g.nz {
+        return false
+    }
+    return g.cells[aoIdx(g, i, j, k)] != 0
+}
+
+# Builds the occupancy grid of a body (low detail mesh, vehicle frame) and the four tyres of spec.
+function aoBuild(occ: ptr<CvMesh>, s: CvSpec) -> ptr<CvGrid> {
+    let g: ptr<CvGrid> = calloc(1, sizeof<CvGrid>()) as ptr<CvGrid>
+    g.x0 = s.xTail - 0.3
+    g.y0 = s.groundY - 0.1
+    g.z0 = -0.5 * s.width - 0.4
+    g.nx = ((s.xNose - s.xTail + 0.6) / AO_CELL) as i32 + 1
+    g.ny = ((s.height + 0.3) / AO_CELL) as i32 + 1
+    g.nz = ((s.width + 0.8) / AO_CELL) as i32 + 1
+    g.cells = calloc((g.nx * g.ny * g.nz) as i64, 1) as ptr<u8>
+    for t in 0 to occ.nt {
+        let a: i32 = occ.idx[t * 3]
+        let b: i32 = occ.idx[t * 3 + 1]
+        let c: i32 = occ.idx[t * 3 + 2]
+        let ax: f64 = occ.pos[a * 3] as f64
+        let ay: f64 = occ.pos[a * 3 + 1] as f64
+        let az: f64 = occ.pos[a * 3 + 2] as f64
+        let bx: f64 = occ.pos[b * 3] as f64
+        let by: f64 = occ.pos[b * 3 + 1] as f64
+        let bz: f64 = occ.pos[b * 3 + 2] as f64
+        let cx: f64 = occ.pos[c * 3] as f64
+        let cy: f64 = occ.pos[c * 3 + 1] as f64
+        let cz: f64 = occ.pos[c * 3 + 2] as f64
+        let el: f64 = cvMax(sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (bz - az) * (bz - az)), sqrt((cx - ax) * (cx - ax) + (cy - ay) * (cy - ay) + (cz - az) * (cz - az)))
+        let n: i32 = (el / 0.03) as i32 + 1
+        for i in 0 to n + 1 {
+            for j in 0 to n + 1 - i {
+                let u: f64 = (i as f64) / (n as f64)
+                let v: f64 = (j as f64) / (n as f64)
+                aoMark(g, ax + (bx - ax) * u + (cx - ax) * v, ay + (by - ay) * u + (cy - ay) * v, az + (bz - az) * u + (cz - az) * v)
+            }
+        }
+    }
+    # tyres as solid cylinders about the z axis at each hub
+    for w in 0 to 4 {
+        let mut hx: f64 = s.xFront
+        if w >= 2 {
+            hx = s.xRear
+        }
+        let mut hz: f64 = 0.5 * s.track
+        if w % 2 == 0 {
+            hz = 0.0 - 0.5 * s.track
+        }
+        let r: f64 = s.tyreR
+        let mut x: f64 = hx - r
+        while x <= hx + r {
+            let mut y: f64 = s.hubY - r
+            while y <= s.hubY + r {
+                let dx: f64 = x - hx
+                let dy: f64 = y - s.hubY
+                if dx * dx + dy * dy <= r * r {
+                    let mut z: f64 = hz - 0.5 * s.tyreW
+                    while z <= hz + 0.5 * s.tyreW {
+                        aoMark(g, x, y, z)
+                        z = z + AO_CELL * 0.9
+                    }
+                }
+                y = y + AO_CELL * 0.9
+            }
+            x = x + AO_CELL * 0.9
+        }
+    }
+    return g
+}
+
+# Writes the ambient occlusion of every vertex of m (vehicle frame, normals present). occ is the low
+# detail body used as the occluder.
+export function cvBakeAO(m: ptr<CvMesh>, occ: ptr<CvMesh>, s: CvSpec) -> void {
+    let g: ptr<CvGrid> = aoBuild(occ, s)
+    let dirs: ptr<f64> = cvAllocF(AO_RAYS * 3)
+    for i in 0 to AO_RAYS {
+        let u: f64 = ((i as f64) + 0.5) / (AO_RAYS as f64)
+        let r: f64 = sqrt(u)
+        let phi: f64 = 2.399963229728653 * (i as f64)
+        dirs[i * 3] = r * cos(phi)
+        dirs[i * 3 + 1] = r * sin(phi)
+        dirs[i * 3 + 2] = sqrt(1.0 - u)
+    }
+    for v in 0 to m.nv {
+        let nx: f64 = m.nrm[v * 3] as f64
+        let ny: f64 = m.nrm[v * 3 + 1] as f64
+        let nz: f64 = m.nrm[v * 3 + 2] as f64
+        let mut tx: f64 = 0.0
+        let mut ty: f64 = 1.0
+        let mut tz: f64 = 0.0
+        if cvAbs(ny) > 0.9 {
+            tx = 1.0
+            ty = 0.0
+        }
+        let mut bx: f64 = ny * tz - nz * ty
+        let mut by: f64 = nz * tx - nx * tz
+        let mut bz: f64 = nx * ty - ny * tx
+        let bl: f64 = sqrt(bx * bx + by * by + bz * bz) + 1.0e-12
+        bx = bx / bl
+        by = by / bl
+        bz = bz / bl
+        let cx: f64 = ny * bz - nz * by
+        let cy: f64 = nz * bx - nx * bz
+        let cz: f64 = nx * by - ny * bx
+        let px: f64 = (m.pos[v * 3] as f64) + nx * 0.07
+        let py: f64 = (m.pos[v * 3 + 1] as f64) + ny * 0.07
+        let pz: f64 = (m.pos[v * 3 + 2] as f64) + nz * 0.07
+        let mut hits: i32 = 0
+        for r in 0 to AO_RAYS {
+            let dx: f64 = bx * dirs[r * 3] + cx * dirs[r * 3 + 1] + nx * dirs[r * 3 + 2]
+            let dy: f64 = by * dirs[r * 3] + cy * dirs[r * 3 + 1] + ny * dirs[r * 3 + 2]
+            let dz: f64 = bz * dirs[r * 3] + cz * dirs[r * 3 + 1] + nz * dirs[r * 3 + 2]
+            let mut t: f64 = 0.05
+            let mut hit: bool = false
+            while t < 1.4 {
+                let qx: f64 = px + dx * t
+                let qy: f64 = py + dy * t
+                let qz: f64 = pz + dz * t
+                if qy <= s.groundY {
+                    hit = true
+                    break
+                }
+                if aoHit(g, qx, qy, qz) {
+                    hit = true
+                    break
+                }
+                t = t + 0.05
+            }
+            if hit {
+                hits = hits + 1
+            }
+        }
+        m.ao[v] = (1.0 - 0.88 * (hits as f64) / (AO_RAYS as f64)) as f32
+    }
+}
+
+# Occlusion of a wheel mesh in its own frame: the inner face and the region near the rim are darker.
+export function cvBakeWheelAO(m: ptr<CvMesh>, s: CvSpec) -> void {
+    for v in 0 to m.nv {
+        let z: f64 = m.pos[v * 3 + 2] as f64
+        let r: f64 = sqrt((m.pos[v * 3] as f64) * (m.pos[v * 3] as f64) + (m.pos[v * 3 + 1] as f64) * (m.pos[v * 3 + 1] as f64))
+        let inner: f64 = cvMax(0.0, cvMin(1.0, (0.0 - z) / (0.5 * s.tyreW)))
+        let deep: f64 = cvMax(0.0, cvMin(1.0, (0.12 - z) / 0.12))
+        let bead: f64 = cvMax(0.0, cvMin(1.0, (s.rimR + 0.04 - r) / 0.04))
+        m.ao[v] = (1.0 - 0.45 * inner - 0.25 * deep - 0.20 * bead * (0.5 + 0.5 * cvMin(1.0, deep * 2.0))) as f32
+    }
+}

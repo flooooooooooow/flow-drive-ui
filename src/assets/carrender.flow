@@ -1,0 +1,359 @@
+# @module assets.carrender
+# Draws the Chrono Audi with render3d: body at three levels of detail, four wheels that steer, spin
+# and move with the suspension, brake discs that glow with temperature, suspension links drawn from
+# the solved linkage, and lamps.
+#
+# Interface for callers that own a vehicle state (see docs/real-car.md):
+#   let m: CarModel = crLoad("assets/vehicles/chrono_audi/derived")
+#   crDraw(m, params, state, view, lights, -1)        // hifi state: body pose, wheel spin, travel, rack
+#   crDrawPose(m, pose, view, lights, -1)             // any state that can fill a CarPose
+# crDraw submits to render3d and leaves the framebuffer to the caller. detail -1 picks the level of
+# detail from the distance between the eye and the car, 0 to 2 force one, 3 draws wheels at detail 1 and the
+# suspension without the body, for the debug overlay.
+#
+# Frames. World +Y up. Body +X forward, +Y up, +Z right, origin at the sprung centre of mass. The
+# body mesh sits in the body frame. The wheel mesh has its axle along z and its origin at the hub.
+# Names carry a cr prefix.
+
+import "stdlib/render3d.flow"
+import physics.meshio { ObjMesh, objLoad, objDraw }
+import vehicle.vmath { Vec3d, Quatd, Mat3d, vec, vadd, vsub, vscale, vlen, qrotate, mfromq, mmul, mvec }
+import vehicle.kinematics { KinSpec, KinPose, kinUpperBall, kinLowerBall, kinTieRodOuter, kinSpringPoint }
+import vehicle.hifi { HvParams, HvState, HvCorner, hvKin, hvGetCorner }
+
+extern {
+    function sqrt(x: f64) -> f64
+    function cos(x: f64) -> f64
+    function sin(x: f64) -> f64
+}
+
+export struct CarModel {
+    ok: bool,
+    body0: ObjMesh, body1: ObjMesh, body2: ObjMesh,
+    wheel0: ObjMesh, wheel1: ObjMesh, wheel2: ObjMesh,
+    lodNear: f64,
+    lodFar: f64,
+    headL: Vec3d, headR: Vec3d, tailL: Vec3d, tailR: Vec3d,
+    discOuter: f64, discInner: f64, discOffset: f64
+}
+
+# One corner: wheel and linkage points in the body frame.
+export struct CarCorner {
+    centre: Vec3d,
+    rot: Mat3d,
+    spin: f64,
+    brakeC: f64,
+    left: bool,
+    uf: Vec3d, ur: Vec3d, ubj: Vec3d,
+    lf: Vec3d, lr: Vec3d, lbj: Vec3d,
+    tri: Vec3d, tro: Vec3d,
+    springTop: Vec3d, springBottom: Vec3d
+}
+
+export struct CarPose {
+    position: Vec3d,
+    orientation: Quatd,
+    c0: CarCorner, c1: CarCorner, c2: CarCorner, c3: CarCorner
+}
+
+export struct CarView {
+    viewProj: ptr<f32>,
+    eye: Vec3d,
+    toLight: V3
+}
+
+export struct CarLights {
+    head: bool,
+    brake: bool,
+    reverse: bool
+}
+
+export struct CarStats {
+    tris: i32,
+    detail: i32
+}
+
+export function crLoad(dir: string) -> CarModel {
+    let b0: ObjMesh = objLoad(dir + "/audi_body_lod0.obj", 16384)
+    let b1: ObjMesh = objLoad(dir + "/audi_body_lod1.obj", 16384)
+    let b2: ObjMesh = objLoad(dir + "/audi_body_lod2.obj", 16384)
+    let w0: ObjMesh = objLoad(dir + "/audi_wheel_lod0.obj", 16384)
+    let w1: ObjMesh = objLoad(dir + "/audi_wheel_lod1.obj", 16384)
+    let w2: ObjMesh = objLoad(dir + "/audi_wheel_lod2.obj", 16384)
+    return CarModel {
+        ok: b0.ok and b1.ok and b2.ok and w0.ok and w1.ok and w2.ok,
+        body0: b0, body1: b1, body2: b2, wheel0: w0, wheel1: w1, wheel2: w2,
+        lodNear: 7.0, lodFar: 22.0,
+        headL: vec(2.21, -0.12, -0.56), headR: vec(2.21, -0.12, 0.56),
+        tailL: vec(-2.40, -0.04, -0.62), tailR: vec(-2.40, -0.04, 0.62),
+        discOuter: 0.24, discInner: 0.12, discOffset: 0.075
+    }
+}
+
+# ---- Matrices --------------------------------------------------------------------------
+
+function crMat(out: ptr<f32>, r: Mat3d, t: Vec3d) -> void {
+    out[0] = r.a as f32
+    out[1] = r.b as f32
+    out[2] = r.c as f32
+    out[3] = t.x as f32
+    out[4] = r.d as f32
+    out[5] = r.e as f32
+    out[6] = r.f as f32
+    out[7] = t.y as f32
+    out[8] = r.g as f32
+    out[9] = r.h as f32
+    out[10] = r.i as f32
+    out[11] = t.z as f32
+    out[12] = 0.0
+    out[13] = 0.0
+    out[14] = 0.0
+    out[15] = 1.0
+}
+
+function crRz(a: f64) -> Mat3d {
+    return Mat3d { a: cos(a), b: 0.0 - sin(a), c: 0.0, d: sin(a), e: cos(a), f: 0.0, g: 0.0, h: 0.0, i: 1.0 }
+}
+
+function crFlipY() -> Mat3d {
+    return Mat3d { a: -1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0, g: 0.0, h: 0.0, i: -1.0 }
+}
+
+function crV3(p: Vec3d) -> V3 {
+    return v3(p.x as f32, p.y as f32, p.z as f32)
+}
+
+# ---- Primitives into the current render3d mesh -----------------------------------------
+
+# Quad with its normal turned to face away from `inside`.
+function crQuadOut(a: V3, b: V3, c: V3, d: V3, inside: V3, col: V3) -> void {
+    let n: V3 = v3_face_normal(a, b, c)
+    let centre: V3 = v3_scale(v3_add(v3_add(a, b), v3_add(c, d)), 0.25)
+    if v3_dot(n, v3_sub(centre, inside)) < 0.0 {
+        r3d_mesh_quad(d, c, b, a, col)
+    } else {
+        r3d_mesh_quad(a, b, c, d, col)
+    }
+}
+
+# Square prism between two points.
+function crRod(a: V3, b: V3, r: f32, col: V3) -> void {
+    let d: V3 = v3_sub(b, a)
+    if v3_len(d) < 0.0001 { return }
+    let dn: V3 = v3_norm(d)
+    let mut ref: V3 = v3(0.0, 1.0, 0.0)
+    if fabsf(dn.y) > 0.9 {
+        ref = v3(1.0, 0.0, 0.0)
+    }
+    let u: V3 = v3_scale(v3_norm(v3_cross(dn, ref)), r)
+    let w: V3 = v3_scale(v3_norm(v3_cross(dn, v3_norm(v3_cross(dn, ref)))), r)
+    let a0: V3 = v3_sub(v3_neg(u), w)
+    let a1: V3 = v3_sub(u, w)
+    let a2: V3 = v3_add(u, w)
+    let a3: V3 = v3_add(v3_neg(u), w)
+    let mid: V3 = v3_scale(v3_add(a, b), 0.5)
+    crQuadOut(v3_add(a, a0), v3_add(a, a1), v3_add(b, a1), v3_add(b, a0), mid, col)
+    crQuadOut(v3_add(a, a1), v3_add(a, a2), v3_add(b, a2), v3_add(b, a1), mid, col)
+    crQuadOut(v3_add(a, a2), v3_add(a, a3), v3_add(b, a3), v3_add(b, a2), mid, col)
+    crQuadOut(v3_add(a, a3), v3_add(a, a0), v3_add(b, a0), v3_add(b, a3), mid, col)
+}
+
+# Brake disc colour from its temperature (Celsius): grey below 300, dull red from 450, orange near
+# 650 and yellow white above 800.
+function crDiscColour(tc: f64) -> V3 {
+    let base: V3 = v3(0.36, 0.36, 0.38)
+    let t: f32 = tc as f32
+    if t < 300.0 {
+        return base
+    }
+    if t < 650.0 {
+        let k: f32 = (t - 300.0) / 350.0
+        return v3(0.36 + 0.60 * k, 0.36 - 0.24 * k, 0.38 - 0.30 * k)
+    }
+    let k2: f32 = r3d_minf((t - 650.0) / 250.0, 1.0)
+    return v3(0.96 + 0.04 * k2, 0.12 + 0.70 * k2, 0.08 + 0.55 * k2)
+}
+
+# Disc as a ring of quads in the plane z = zOff of the wheel frame, both faces, transformed to world.
+function crDisc(model: &[f32], zOff: f32, rIn: f32, rOut: f32, col: V3) -> void {
+    let n: i32 = 20
+    for k in 0 to n {
+        let a0: f32 = 6.2831853 * (k as f32) / (n as f32)
+        let a1: f32 = 6.2831853 * ((k + 1) as f32) / (n as f32)
+        let p0: V3 = m4_point(model, v3(rIn * cosf(a0), rIn * sinf(a0), zOff))
+        let p1: V3 = m4_point(model, v3(rOut * cosf(a0), rOut * sinf(a0), zOff))
+        let p2: V3 = m4_point(model, v3(rOut * cosf(a1), rOut * sinf(a1), zOff))
+        let p3: V3 = m4_point(model, v3(rIn * cosf(a1), rIn * sinf(a1), zOff))
+        r3d_mesh_quad(p0, p1, p2, p3, col)
+        r3d_mesh_quad(p3, p2, p1, p0, col)
+    }
+}
+
+# ---- Pose from the vehicle state -------------------------------------------------------
+
+function crCorner(p: HvParams, s: HvState, i: i32) -> CarCorner {
+    let k: KinSpec = hvKin(p, i)
+    let c: HvCorner = hvGetCorner(s, i)
+    let pose: KinPose = c.pose
+    return CarCorner {
+        centre: pose.wc, rot: pose.rot, spin: c.spinAngle, brakeC: c.brake.temperature, left: k.side < 0.0,
+        uf: k.uf, ur: k.ur, ubj: kinUpperBall(k, pose),
+        lf: k.lf, lr: k.lr, lbj: kinLowerBall(k, pose),
+        tri: k.tri, tro: kinTieRodOuter(k, pose),
+        springTop: k.springTop, springBottom: kinSpringPoint(k, pose)
+    }
+}
+
+# Pose of the hifi vehicle. The steering of each wheel is in the rotation of the solved upright.
+export function crPoseFromHifi(p: HvParams, s: HvState) -> CarPose {
+    return CarPose {
+        position: s.position, orientation: s.orientation,
+        c0: crCorner(p, s, 0), c1: crCorner(p, s, 1), c2: crCorner(p, s, 2), c3: crCorner(p, s, 3)
+    }
+}
+
+# ---- Drawing ---------------------------------------------------------------------------
+
+function crToWorld(rb: Mat3d, pos: Vec3d, q: Vec3d) -> V3 {
+    return crV3(vadd(pos, mvec(rb, q)))
+}
+
+function crSuspension(c: CarCorner, rb: Mat3d, pos: Vec3d) -> void {
+    let arm: V3 = v3(0.30, 0.31, 0.33)
+    let steel: V3 = v3(0.18, 0.19, 0.21)
+    let spring: V3 = v3(0.10, 0.32, 0.62)
+    let ubj: V3 = crToWorld(rb, pos, c.ubj)
+    let lbj: V3 = crToWorld(rb, pos, c.lbj)
+    crRod(crToWorld(rb, pos, c.uf), ubj, 0.011, arm)
+    crRod(crToWorld(rb, pos, c.ur), ubj, 0.011, arm)
+    crRod(crToWorld(rb, pos, c.lf), lbj, 0.013, arm)
+    crRod(crToWorld(rb, pos, c.lr), lbj, 0.013, arm)
+    crRod(crToWorld(rb, pos, c.tri), crToWorld(rb, pos, c.tro), 0.008, arm)
+    crRod(ubj, lbj, 0.018, steel)
+    crRod(crToWorld(rb, pos, c.springTop), crToWorld(rb, pos, c.springBottom), 0.03, spring)
+}
+
+function crDrawCorner(m: CarModel, c: CarCorner, rb: Mat3d, pos: Vec3d, vp: &[f32], light: V3, detail: i32) -> i32 {
+    let ru: Mat3d = mmul(rb, c.rot)
+    let hub: Vec3d = vadd(pos, mvec(rb, c.centre))
+    let mut model: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let pm: ptr<f32> = model
+    # Disc and caliper in the upright frame, inboard of the rim.
+    crMat(pm, ru, hub)
+    let inboard: f32 = if c.left { 1.0 } else { -1.0 }
+    r3d_mesh_reset()
+    crDisc(model, inboard * (m.discOffset as f32), m.discInner as f32, m.discOuter as f32, crDiscColour(c.brakeC))
+    r3d_mesh_box(m4_point(model, v3(0.0, (m.discOuter as f32) - 0.03, inboard * (m.discOffset as f32))), v3(0.05, 0.04, 0.03), v3(0.55, 0.12, 0.10))
+    let ident: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    r3d_draw_mesh(ident, vp, light, R3D_FLAT)
+    # Wheel: upright rotation, then roll about the axle (forward motion turns the top forward, which is
+    # a rotation about -z), with the mesh turned half a turn about y on the right side.
+    let mut rw: Mat3d = mmul(ru, crRz(0.0 - c.spin))
+    if !c.left {
+        rw = mmul(rw, crFlipY())
+    }
+    crMat(pm, rw, hub)
+    if detail == 0 {
+        return objDraw(m.wheel0, model, vp, light, R3D_GOURAUD)
+    }
+    if detail == 1 or detail == 3 {
+        return objDraw(m.wheel1, model, vp, light, R3D_GOURAUD)
+    }
+    return objDraw(m.wheel2, model, vp, light, R3D_GOURAUD)
+}
+
+function crLamp(vp: &[f32], p: V3, radius: f32, col: V3) -> void {
+    r3d_sprite(vp, p, radius, col)
+}
+
+# Draw the car from a pose. Returns the triangles submitted.
+export function crDrawPose(m: CarModel, pose: CarPose, v: CarView, lights: CarLights, detailIn: i32) -> CarStats {
+    let mut vp: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    for i in 0 to 16 {
+        vp[i] = v.viewProj[i]
+    }
+    let rb: Mat3d = mfromq(pose.orientation)
+    let dist: f64 = vlen(vsub(v.eye, pose.position))
+    let mut detail: i32 = detailIn
+    if detail < 0 {
+        detail = 2
+        if dist < m.lodFar {
+            detail = 1
+        }
+        if dist < m.lodNear {
+            detail = 0
+        }
+    }
+    let mut tris: i32 = 0
+    # Suspension links.
+    r3d_mesh_reset()
+    crSuspension(pose.c0, rb, pose.position)
+    crSuspension(pose.c1, rb, pose.position)
+    crSuspension(pose.c2, rb, pose.position)
+    crSuspension(pose.c3, rb, pose.position)
+    let mut ident: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    tris = tris + r3d_mesh_tris()
+    r3d_set_cull(R3D_CULL_NONE)
+    r3d_draw_mesh(ident, vp, v.toLight, R3D_FLAT)
+    r3d_set_cull(R3D_CULL_BACK)
+    tris = tris + crDrawCorner(m, pose.c0, rb, pose.position, vp, v.toLight, detail)
+    tris = tris + crDrawCorner(m, pose.c1, rb, pose.position, vp, v.toLight, detail)
+    tris = tris + crDrawCorner(m, pose.c2, rb, pose.position, vp, v.toLight, detail)
+    tris = tris + crDrawCorner(m, pose.c3, rb, pose.position, vp, v.toLight, detail)
+    # Body.
+    let mut model: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let pm: ptr<f32> = model
+    crMat(pm, rb, pose.position)
+    if detail == 3 {
+        tris = tris + 0
+    } else {
+    if detail == 0 {
+        tris = tris + objDraw(m.body0, model, vp, v.toLight, R3D_GOURAUD)
+    } else {
+        if detail == 1 {
+            tris = tris + objDraw(m.body1, model, vp, v.toLight, R3D_GOURAUD)
+        } else {
+            tris = tris + objDraw(m.body2, model, vp, v.toLight, R3D_GOURAUD)
+        }
+    }
+    }
+    # Lamps as unlit sprites in front of the body.
+    if lights.head {
+        let hc: V3 = v3(1.0, 0.96, 0.80)
+        crLamp(vp, crToWorld(rb, pose.position, m.headL), 0.07, hc)
+        crLamp(vp, crToWorld(rb, pose.position, m.headR), 0.07, hc)
+    }
+    let mut tc: V3 = v3(0.45, 0.02, 0.02)
+    let mut tr: f32 = 0.045
+    if lights.brake {
+        tc = v3(1.0, 0.05, 0.04)
+        tr = 0.075
+    }
+    crLamp(vp, crToWorld(rb, pose.position, m.tailL), tr, tc)
+    crLamp(vp, crToWorld(rb, pose.position, m.tailR), tr, tc)
+    if lights.reverse {
+        crLamp(vp, crToWorld(rb, pose.position, vec(m.tailL.x, m.tailL.y - 0.08, m.tailL.z + 0.2)), 0.04, v3(1.0, 1.0, 1.0))
+        crLamp(vp, crToWorld(rb, pose.position, vec(m.tailR.x, m.tailR.y - 0.08, m.tailR.z - 0.2)), 0.04, v3(1.0, 1.0, 1.0))
+    }
+    return CarStats { tris: tris, detail: detail }
+}
+
+# Draw the car from the research-grade vehicle state.
+export function crDraw(m: CarModel, p: HvParams, s: HvState, v: CarView, lights: CarLights, detail: i32) -> CarStats {
+    return crDrawPose(m, crPoseFromHifi(p, s), v, lights, detail)
+}
+
+# Copy of a pose with one brake disc temperature replaced (Celsius), for display.
+export function crWithBrakeTemp(pose: CarPose, corner: i32, tc: f64) -> CarPose {
+    let c: CarCorner = if corner == 0 { pose.c0 } else { if corner == 1 { pose.c1 } else { if corner == 2 { pose.c2 } else { pose.c3 } } }
+    let n: CarCorner = CarCorner {
+        centre: c.centre, rot: c.rot, spin: c.spin, brakeC: tc, left: c.left,
+        uf: c.uf, ur: c.ur, ubj: c.ubj, lf: c.lf, lr: c.lr, lbj: c.lbj, tri: c.tri, tro: c.tro,
+        springTop: c.springTop, springBottom: c.springBottom
+    }
+    return CarPose {
+        position: pose.position, orientation: pose.orientation,
+        c0: if corner == 0 { n } else { pose.c0 }, c1: if corner == 1 { n } else { pose.c1 },
+        c2: if corner == 2 { n } else { pose.c2 }, c3: if corner == 3 { n } else { pose.c3 }
+    }
+}

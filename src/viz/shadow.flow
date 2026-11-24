@@ -1,0 +1,54 @@
+# @module viz.shadow
+# A second crank-resolved engine that feeds the cycle table when the host cannot call vizCycRecord from
+# inside its own engine step. It shares the property tables of the live engine, is held at the engine
+# speed, throttle, spark and fuel state of the live engine (fixed speed mode) and takes a small number of
+# crank steps per drawn frame, recording each into the cycle table of the panel. At 2 degree steps a
+# cycle is 360 steps, so with 30 steps per frame the table refreshes every 12 frames. The panel replays
+# the last complete cycle, so nothing is recomputed for the drawing itself. The cost is the steps taken,
+# reported by vizShadowAdvance. Names carry a viz prefix.
+
+import engine.eng_params { EngParams }
+import engine.eng_engine { EngSys, eng_sys_new_tables, eng_step, eng_finish_cycle }
+import engine.eng_util { eng_rpm_to_rads }
+import viz.cycle { VizCycle, vizCycRecord }
+
+export struct VizShadow {
+    sys: ptr<EngSys>,
+    cyc: ptr<VizCycle>,
+    steps: i64
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# live: the engine whose operating point is followed. dtheta: crank step in degrees.
+export function vizShadowNew(live: ptr<EngSys>, cyc: ptr<VizCycle>, dtheta: f64) -> ptr<VizShadow> {
+    let sh: ptr<VizShadow> = calloc(1, sizeof<VizShadow>()) as ptr<VizShadow>
+    let mut pr: EngParams = live.pr
+    pr.dtheta = dtheta
+    sh.sys = eng_sys_new_tables(pr, live.th, live.bt)
+    sh.sys.fixed_speed = 1
+    sh.sys.omega = eng_rpm_to_rads(pr.rpm_idle)
+    sh.cyc = cyc
+    return sh
+}
+
+# Take n crank steps at the given operating point. Returns n.
+export function vizShadowAdvance(sh: ptr<VizShadow>, rpm: f64, throttle: f64, adv: f64, fuelOn: bool, n: i32) -> i32 {
+    let e: ptr<EngSys> = sh.sys
+    e.omega = eng_rpm_to_rads(rpm)
+    e.throttle = throttle
+    e.adv = adv
+    e.fuel_on = if fuelOn { 1 } else { 0 }
+    for i in 0 to n step 1 {
+        let t0: f64 = e.theta
+        eng_step(e)
+        if e.theta < t0 {
+            eng_finish_cycle(e)
+        }
+        vizCycRecord(sh.cyc, e)
+    }
+    sh.steps = sh.steps + (n as i64)
+    return n
+}

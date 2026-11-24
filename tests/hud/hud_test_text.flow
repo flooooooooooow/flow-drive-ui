@@ -1,0 +1,149 @@
+# Tests of the scalable text: measured widths against the font advances, glyph coverage against
+# the outline area, that text is clipped to the framebuffer, and the number formatting.
+#   flow run tests/hud/hud_test_text.flow
+
+import hud.draw { HudDisplay, hdNew, hdColor, hdClip, hdClipReset }
+import hud.text { hdText, hdTextWidth, hdNum, hdNumPad, hdClock, hdDelta, hdJoin, hdCharAdvance, HD_FACE_REGULAR, HD_FACE_BOLD, HD_LEFT, HD_CENTER, HD_RIGHT, HD_BASE, HD_MID, HD_TOP }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish, hdtBuffer, hdtGuardsIntact, hdtSum, hdtPixel, hdtClear }
+
+const W: i32 = 400
+const H: i32 = 200
+
+function streq(a: string, b: string) -> bool {
+    let x: ptr<u8> = a as ptr<u8>
+    let y: ptr<u8> = b as ptr<u8>
+    let mut i: i32 = 0
+    while x[i] != 0 and y[i] != 0 {
+        if x[i] != y[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return x[i] == y[i]
+}
+
+# Leftmost and rightmost column and top and bottom row with any ink.
+function inkBox(p: ptr<u8>, out: ptr<i32>) -> void {
+    out[0] = W
+    out[1] = H
+    out[2] = -1
+    out[3] = -1
+    for y in 0 to H step 1 {
+        for x in 0 to W step 1 {
+            if p[3 * (y * W + x)] > 8 {
+                if x < out[0] { out[0] = x }
+                if y < out[1] { out[1] = y }
+                if x > out[2] { out[2] = x }
+                if y > out[3] { out[3] = y }
+            }
+        }
+    }
+}
+
+function testFormat() -> void {
+    hdtCheck(streq(hdNum(3.14159, 2), "3.14"), "num 3.14")
+    hdtCheck(streq(hdNum(-0.04, 1), "0.0"), "num negative zero has no sign")
+    hdtCheck(streq(hdNum(-12.5, 0), "-13"), "num rounds half away from zero")
+    hdtCheck(streq(hdNum(64.996, 2), "65.00"), "num carries the rounded fraction")
+    hdtCheck(streq(hdNum(0.5, 3), "0.500"), "num pads the fraction")
+    hdtCheck(streq(hdNumPad(7.0, 3), "007"), "pad")
+    hdtCheck(streq(hdClock(83.456, 3), "1:23.456"), "clock m:ss.mmm")
+    hdtCheck(streq(hdClock(5.0, 1), "0:05.0"), "clock one decimal")
+    hdtCheck(streq(hdClock(3725.0, 0), "1:02:05"), "clock h:mm:ss")
+    hdtCheck(streq(hdDelta(0.1234, 3), "+0.123"), "delta plus")
+    hdtCheck(streq(hdDelta(-1.5, 2), "-1.50"), "delta minus")
+    hdtCheck(streq(hdJoin("120", " km/h"), "120 km/h"), "join")
+}
+
+function testMetrics() -> void {
+    # DejaVu Sans: the digit advance is 1303 of 2048 units, so 10 digits at 20 pt are 127.25 pt
+    hdtNear(hdCharAdvance(48, 20.0, HD_FACE_REGULAR), 1303.0 * 20.0 / 2048.0, 0.001, "digit advance")
+    hdtNear(hdTextWidth("0123456789", 20.0, HD_FACE_REGULAR), 10.0 * 1303.0 * 20.0 / 2048.0, 0.001, "digit string width")
+    hdtNear(hdTextWidth("1111", 20.0, HD_FACE_REGULAR), hdTextWidth("0000", 20.0, HD_FACE_REGULAR), 0.001, "digits are tabular")
+    hdtNear(hdTextWidth("", 20.0, HD_FACE_REGULAR), 0.0, 0.0001, "empty width")
+    hdtNear(hdTextWidth("abc", 40.0, HD_FACE_BOLD), 2.0 * hdTextWidth("abc", 20.0, HD_FACE_BOLD), 0.001, "width scales with size")
+}
+
+function testInk(p: ptr<u8>) -> void {
+    hdtClear(p, W, H)
+    let d: ptr<HudDisplay> = hdNew(p, W, H, 1.0)
+    hdColor(d, 0xFFFFFF, 1.0)
+    # a capital H at 100 pt on the baseline y = 120: its stems reach the cap height 1493 / 2048 em
+    hdText(d, 20.0, 120.0, "H", 100.0, HD_FACE_REGULAR, HD_LEFT | HD_BASE)
+    let box: array<i32, 4> = [0, 0, 0, 0]
+    let b: ptr<i32> = box
+    inkBox(p, b)
+    let cap: f64 = 1493.0 / 2048.0 * 100.0
+    hdtNear((120 - b[1]) as f64, cap, 1.6, "H cap height")
+    hdtNear((b[3] + 1 - 120) as f64, 0.0, 1.6, "H sits on the baseline")
+    # the ink is narrower than the advance but starts after the left bearing
+    hdtCheck(b[0] >= 20 and b[2] < 20 + 80, "H ink inside its advance")
+    # stem area: ink of a bold H is larger than a regular H
+    let ink1: f64 = hdtSum(p, W, H)
+    hdtClear(p, W, H)
+    hdText(d, 20.0, 120.0, "H", 100.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    hdtCheck(hdtSum(p, W, H) > ink1 * 1.2, "bold has more ink than regular")
+    # a size scaling of 2 gives 4 times the ink (within the hinting free rounding)
+    hdtClear(p, W, H)
+    hdText(d, 20.0, 90.0, "O", 50.0, HD_FACE_REGULAR, HD_LEFT | HD_BASE)
+    let a1: f64 = hdtSum(p, W, H)
+    hdtClear(p, W, H)
+    hdText(d, 20.0, 150.0, "O", 100.0, HD_FACE_REGULAR, HD_LEFT | HD_BASE)
+    let a2: f64 = hdtSum(p, W, H)
+    hdtNear(a2 / a1, 4.0, 0.06, "ink area scales with the square of the size")
+    # alignment: centred text is centred on x, right aligned text ends at x
+    hdtClear(p, W, H)
+    hdText(d, 200.0, 100.0, "III", 40.0, HD_FACE_REGULAR, HD_CENTER | HD_BASE)
+    inkBox(p, b)
+    let mid: f64 = 0.5 * ((b[0] + b[2] + 1) as f64)
+    hdtNear(mid, 200.0, 2.0, "centred text")
+    hdtClear(p, W, H)
+    hdText(d, 300.0, 100.0, "111", 40.0, HD_FACE_REGULAR, HD_RIGHT | HD_BASE)
+    inkBox(p, b)
+    hdtCheck(b[2] <= 300 and b[2] >= 300 - 14, "right aligned text ends at x")
+    # vertical anchors: HD_MID puts the middle of the capitals on y, HD_TOP the top
+    hdtClear(p, W, H)
+    hdText(d, 20.0, 100.0, "H", 60.0, HD_FACE_REGULAR, HD_LEFT | HD_MID)
+    inkBox(p, b)
+    hdtNear(0.5 * ((b[1] + b[3] + 1) as f64), 100.0, 1.5, "middle anchor")
+    hdtClear(p, W, H)
+    hdText(d, 20.0, 100.0, "H", 60.0, HD_FACE_REGULAR, HD_LEFT | HD_TOP)
+    inkBox(p, b)
+    hdtNear(b[1] as f64, 100.0, 1.2, "top anchor")
+    # text at scale 2 has the same layout in points: twice as wide in pixels
+    hdtClear(p, W, H)
+    let d2: ptr<HudDisplay> = hdNew(p, W, H, 2.0)
+    hdColor(d2, 0xFFFFFF, 1.0)
+    hdText(d2, 10.0, 60.0, "H", 50.0, HD_FACE_REGULAR, HD_LEFT | HD_BASE)
+    inkBox(p, b)
+    hdtNear((120 - b[1]) as f64, cap, 1.6, "H cap height at scale 2")
+}
+
+function testClip(p: ptr<u8>) -> void {
+    hdtClear(p, W, H)
+    let d: ptr<HudDisplay> = hdNew(p, W, H, 1.0)
+    hdColor(d, 0xFFFFFF, 1.0)
+    hdText(d, -30.0, 50.0, "WWWWWW", 60.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    hdText(d, 330.0, 50.0, "WWWWWW", 60.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    hdText(d, 10.0, 5.0, "HHH", 60.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    hdText(d, 10.0, 230.0, "HHH", 60.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    hdtCheck(hdtGuardsIntact(p, W, H), "text off every edge leaves the guards alone")
+    hdtCheck(hdtSum(p, W, H) > 100.0, "the visible part is drawn")
+    hdtClear(p, W, H)
+    hdClip(d, 100.0, 0.0, 50.0, 200.0)
+    hdText(d, 10.0, 100.0, "HHHHHHHHHHHH", 50.0, HD_FACE_REGULAR, HD_LEFT | HD_BASE)
+    let box: array<i32, 4> = [0, 0, 0, 0]
+    let b: ptr<i32> = box
+    inkBox(p, b)
+    hdtCheck(b[0] >= 100 and b[2] <= 149, "clip rectangle limits the text")
+    hdClipReset(d)
+}
+
+function main() -> i32 {
+    let p: ptr<u8> = hdtBuffer(W, H)
+    testFormat()
+    testMetrics()
+    testInk(p)
+    testClip(p)
+    return hdtFinish("hud_test_text")
+}

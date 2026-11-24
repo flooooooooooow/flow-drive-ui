@@ -1,0 +1,302 @@
+# @module carvis.cv_body
+# The parametric car body: a lofted surface through cross sections, smoothed with Catmull-Clark
+# subdivision, then cut with wheel arches.
+#
+# Construction.
+# 1. Stations along the car (denser at the ends, where the plan view curves). At each station a half cross
+#    section of 17 points is placed from the side profile tables of the style (top line, belt line,
+#    underbody) and the plan width. The points run from the underbody centre out to the sill, up the flank,
+#    over the belt line, along the side glass and across the roof to the roof centre. Support points sit
+#    close to the belt line and the roof edge, so the smoothing keeps those edges tight. Where the top line
+#    is level with the belt line (hood, boot) the points follow a deck curve, and where it rises (cabin)
+#    they follow the tumblehome of the greenhouse; a smooth blend joins the two.
+# 2. The grid (stations by 32 ring points, closed round the section) is subdivided 0 to 2 times.
+# 3. Wheel arches. Every ring point outboard of the tyre inner face that lies below the circle of radius
+#    tyreR + gap round the hub is moved up onto that circle. The moved points form the arch roof and the
+#    inner liner. Their v parameter is set to 0.2, which the shader reads as wheel house.
+# 4. The first and last station are welded to their mirror points, which closes the nose and the tail.
+#
+# Material groups: CV_UNDER takes triangles whose three corners have v below 0.34 (underbody and wheel
+# houses). Everything else is CV_BODY. Windows, lamps, grille and shut lines are drawn from masks on the
+# (u, v) parameters by the renderer, so they are exact at any resolution. Frame: x forward, y up, z right.
+
+import carvis.cv_util { cvAllocF, cvAllocI, cvClamp, cvSmooth, cvLerp, cvAbs, cvMin, cvMax }
+import carvis.cv_mesh { CvMesh, cvMeshNew, cvMeshVert, cvMeshTri, CV_BODY, CV_UNDER }
+import carvis.cv_subdiv { CV_CH, cvCcStep }
+import carvis.cv_spec { CvSpec, cvStyleNumbers, cvProfile, cvUnmap }
+
+export const CV_RING: i32 = 32
+export const CV_HALF: i32 = 17
+
+# Station count of the cage for a level of detail (0 is the finest).
+export function cvCageStations(lod: i32) -> i32 {
+    if lod <= 1 {
+        return 37
+    }
+    return 29
+}
+
+# Subdivision levels for a level of detail.
+export function cvLevels(lod: i32) -> i32 {
+    if lod == 0 {
+        return 2
+    }
+    if lod == 1 {
+        return 1
+    }
+    return 0
+}
+
+function cvPlan(u: f64, len: f64, lr: f64, lf: f64) -> f64 {
+    let n: f64 = 2.7
+    if u < lr {
+        let e: f64 = cvClamp(1.0 - u / lr, 0.0, 1.0)
+        return pow(1.0 - pow(e, n), 1.0 / n)
+    }
+    if u > len - lf {
+        let e: f64 = cvClamp((u - (len - lf)) / lf, 0.0, 1.0)
+        return pow(1.0 - pow(e, n), 1.0 / n)
+    }
+    return 1.0
+}
+
+# The right half section at station u: ring[j * 2] is z and ring[j * 2 + 1] is y for j = 0 to 16.
+export function cvHalfSection(s: CvSpec, u: f64, ring: ptr<f64>) -> void {
+    let mut n: array<f64, 12> = []
+    let np: ptr<f64> = n
+    cvStyleNumbers(s.style, np)
+    let pi: f64 = 3.141592653589793
+    let flare: f64 = np[8]
+    let plan: f64 = cvPlan(u, s.length, np[4], np[5])
+    let ur: f64 = s.xRear - s.xTail
+    let uf: f64 = s.xFront - s.xTail
+    let b0: f64 = (u - ur) / 0.45
+    let b1: f64 = (u - uf) / 0.45
+    let bump: f64 = cvMin(1.0, exp(0.0 - b0 * b0) + exp(0.0 - b1 * b1))
+    let w2: f64 = (0.5 * s.width - flare * (1.0 - bump)) * plan
+    let yf: f64 = s.groundY + cvProfile(s, 2, u)
+    let yt: f64 = s.groundY + cvProfile(s, 0, u)
+    let crown: f64 = np[9]
+    let mut yb: f64 = s.groundY + cvProfile(s, 1, u)
+    yb = cvMin(yb, yt - crown)
+    yb = cvMax(yb, yf + 0.18)
+    let g: f64 = cvSmooth(0.0, 1.0, (yt - yb - crown) / 0.28)
+    let wre: f64 = w2 * np[3]
+    let k: f64 = cvMin(1.0, w2 / 0.9)
+    let zin: f64 = cvMin(0.5 * s.track - 0.5 * s.tyreW - 0.04, 0.6 * w2)
+    ring[0] = 0.0
+    ring[1] = yf
+    ring[2] = 0.5 * zin
+    ring[3] = yf
+    ring[4] = zin
+    ring[5] = yf
+    ring[6] = zin + 0.025 * k
+    ring[7] = yf
+    ring[8] = w2 - 0.07 * k
+    ring[9] = yf
+    ring[10] = w2 - 0.014 * k
+    ring[11] = yf + 0.028 * k
+    let hs: f64 = cvMin(0.09, 0.25 * (yb - yf))
+    let yl0: f64 = yf + hs
+    let yl1: f64 = yb - 0.045
+    let span: f64 = yl1 - yl0
+    ring[12] = w2 * 0.995
+    ring[13] = yl0
+    ring[14] = w2 * 0.998
+    ring[15] = yl0 + 0.38 * span
+    ring[16] = w2
+    ring[17] = yl0 + 0.72 * span
+    ring[18] = w2 * 0.988
+    ring[19] = yl1
+    ring[20] = w2 * 0.962
+    ring[21] = yb - 0.008
+    let zs: f64 = w2 * 0.950
+    let y11: f64 = yb + 0.012
+    ring[22] = zs
+    ring[23] = y11
+    for j in 12 to 17 {
+        let sv: f64 = 0.0
+        let mut sp: f64 = 0.0
+        if j == 12 {
+            sp = 0.30
+        }
+        if j == 13 {
+            sp = 0.55
+        }
+        if j == 14 {
+            sp = 0.76
+        }
+        if j == 15 {
+            sp = 0.91
+        }
+        if j == 16 {
+            sp = 1.0
+        }
+        let dz: f64 = zs * (1.0 - pow(sp, 2.3))
+        let dy: f64 = y11 + (yt - y11) * pow(sp, 1.6)
+        let mut gz: f64 = 0.0
+        let mut gy: f64 = 0.0
+        let ye: f64 = yt - 0.040
+        if j == 12 or j == 13 {
+            let mut t: f64 = 0.30
+            if j == 13 {
+                t = 0.66
+            }
+            gz = zs + (wre - zs) * t + 0.014 * sin(pi * t)
+            gy = y11 + (ye - y11) * t
+        }
+        if j == 14 {
+            gz = wre
+            gy = ye
+        }
+        if j == 15 {
+            gz = wre - 0.03
+            gy = yt - 0.014
+        }
+        if j == 16 {
+            gz = 0.0
+            gy = yt
+        }
+        ring[j * 2] = dz * (1.0 - g) + gz * g
+        ring[j * 2 + 1] = dy * (1.0 - g) + gy * g
+    }
+}
+
+# Station positions of the cage, clustered toward the ends.
+export function cvStationU(s: CvSpec, i: i32, nu: i32) -> f64 {
+    let t: f64 = (i as f64) / ((nu - 1) as f64)
+    return s.length * (0.5 * t + 0.5 * (0.5 - 0.5 * cos(3.141592653589793 * t)))
+}
+
+# Moves the points of a ring that lie below the wheel arch circle up onto it. Returns true when moved.
+export function cvArchY(s: CvSpec, x: f64, z: f64, y: f64, gap: f64) -> f64 {
+    let az: f64 = cvAbs(z)
+    let zin: f64 = 0.5 * s.track - 0.5 * s.tyreW - 0.04
+    if az < zin + 0.01 {
+        return y
+    }
+    let r: f64 = s.tyreR + gap
+    let mut out: f64 = y
+    for a in 0 to 2 {
+        let xa: f64 = s.xRear
+        if a == 1 {
+            xa = s.xFront
+        }
+        let dx: f64 = x - xa
+        if cvAbs(dx) < r {
+            let ya: f64 = s.hubY + sqrt(r * r - dx * dx)
+            if out < ya {
+                out = ya
+            }
+        }
+    }
+    return out
+}
+
+# Builds the body mesh at a level of detail. The mesh holds CV_BODY and CV_UNDER triangles, unfinalised.
+export function cvBuildBody(s: CvSpec, lod: i32) -> ptr<CvMesh> {
+    let mut nn: array<f64, 12> = []
+    let np: ptr<f64> = nn
+    cvStyleNumbers(s.style, np)
+    let nu0: i32 = cvCageStations(lod)
+    let levels: i32 = cvLevels(lod)
+    let mut nu: i32 = nu0
+    let mut nv: i32 = CV_RING
+    let mut grid: ptr<f64> = cvAllocF(nu * nv * CV_CH)
+    let ring: ptr<f64> = cvAllocF(CV_HALF * 2 + 2)
+    for i in 0 to nu {
+        let u: f64 = cvStationU(s, i, nu)
+        cvHalfSection(s, u, ring)
+        for r in 0 to nv {
+            let mut j: i32 = r
+            let mut sg: f64 = 1.0
+            if r > 16 {
+                j = CV_RING - r
+                sg = -1.0
+            }
+            let o: i32 = (i * nv + r) * CV_CH
+            grid[o] = s.xTail + u
+            grid[o + 1] = ring[j * 2 + 1]
+            grid[o + 2] = sg * ring[j * 2]
+            grid[o + 3] = u
+            grid[o + 4] = (j as f64) / 16.0
+        }
+        if i == 0 or i == nu - 1 {
+            for r in 0 to nv {
+                grid[(i * nv + r) * CV_CH + 2] = 0.0
+            }
+        }
+    }
+    for lv in 0 to levels {
+        let nu2: i32 = 2 * nu - 1
+        let nv2: i32 = 2 * nv
+        let g2: ptr<f64> = cvAllocF(nu2 * nv2 * CV_CH)
+        cvCcStep(grid, nu, nv, g2)
+        grid = g2
+        nu = nu2
+        nv = nv2
+    }
+    # carve the arches, then build the mesh
+    let cap: i32 = nu * nv + 16
+    let m: ptr<CvMesh> = cvMeshNew(cap + 20000, nu * nv * 2 + 40000)
+    let vid: ptr<i32> = cvAllocI(nu * nv + 1)
+    for i in 0 to nu {
+        for r in 0 to nv {
+            let o: i32 = (i * nv + r) * CV_CH
+            let mut x: f64 = grid[o]
+            let mut y: f64 = grid[o + 1]
+            let z: f64 = grid[o + 2]
+            let mut v: f64 = grid[o + 4]
+            let y2: f64 = cvArchY(s, x, z, y, np[7])
+            if y2 > y + 1.0e-9 {
+                y = y2
+                v = 0.2
+            }
+            let mirror: i32 = (nv - r) % nv
+            if (i == 0 or i == nu - 1) and r > nv / 2 {
+                vid[i * nv + r] = vid[i * nv + mirror]
+            } else {
+                vid[i * nv + r] = cvMeshVert(m, x, y, z, grid[o + 3], v)
+            }
+        }
+    }
+    for i in 0 to nu - 1 {
+        for r in 0 to nv {
+            let r1: i32 = (r + 1) % nv
+            let a: i32 = vid[i * nv + r]
+            let b: i32 = vid[(i + 1) * nv + r]
+            let c: i32 = vid[(i + 1) * nv + r1]
+            let d: i32 = vid[i * nv + r1]
+            cvBodyTri(m, a, b, c)
+            cvBodyTri(m, a, c, d)
+        }
+    }
+    return m
+}
+
+function cvBodyTri(m: ptr<CvMesh>, a: i32, b: i32, c: i32) -> void {
+    if a == b or b == c or a == c {
+        return
+    }
+    let e1x: f64 = (m.pos[b * 3] - m.pos[a * 3]) as f64
+    let e1y: f64 = (m.pos[b * 3 + 1] - m.pos[a * 3 + 1]) as f64
+    let e1z: f64 = (m.pos[b * 3 + 2] - m.pos[a * 3 + 2]) as f64
+    let e2x: f64 = (m.pos[c * 3] - m.pos[a * 3]) as f64
+    let e2y: f64 = (m.pos[c * 3 + 1] - m.pos[a * 3 + 1]) as f64
+    let e2z: f64 = (m.pos[c * 3 + 2] - m.pos[a * 3 + 2]) as f64
+    let nx: f64 = e1y * e2z - e1z * e2y
+    let ny: f64 = e1z * e2x - e1x * e2z
+    let nz: f64 = e1x * e2y - e1y * e2x
+    if nx * nx + ny * ny + nz * nz < 1.0e-16 {
+        return
+    }
+    let mut under: bool = true
+    if m.par[a * 2 + 1] >= 0.34 or m.par[b * 2 + 1] >= 0.34 or m.par[c * 2 + 1] >= 0.34 {
+        under = false
+    }
+    if under {
+        cvMeshTri(m, a, b, c, CV_UNDER)
+    } else {
+        cvMeshTri(m, a, b, c, CV_BODY)
+    }
+}

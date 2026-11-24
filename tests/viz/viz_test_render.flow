@@ -1,0 +1,75 @@
+# A rendered frame against a committed reference. The gearbox view and the engine panel are drawn at
+# 1440 x 900 from a fixed state and a cycle table recorded from the engine at 3000 rpm, and the FNV-1a hash
+# of the pixels is compared with the value recorded when tests/viz/reference/frame.png was made. The
+# image is written to build/viz_frame.ppm on every run. After a change of the look, read the new image and
+# update the hash:
+#   flow run tests/viz/viz_test_render.flow ; python3 tools/hud_png.py build/viz_frame.ppm tests/viz/reference/frame.png
+# The hash depends on the C library sin and cos and was made on arm64 macOS. The test also draws a second
+# frame from a state with one gear torque changed and checks that the hash differs, so the comparison can fail.
+
+import hud.draw { HudDisplay, hdClear }
+import hud.hud { hud_display_new }
+import hud.image { hdWritePpm }
+import vehicle.drivetrain { DtrParams, dtrCombustionSaloon }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, eng_sys_new }
+import viz.state { VizState, vizStateNew, vizFillEngine }
+import viz.ui { VizUi, vizUiNew, vizUiUpdate, vizUiLayout, vizUiDraw, vizUiAttachEngine }
+import viz.shadow { vizShadowAdvance }
+import hud.testkit { hdtCheck, hdtFinish, hdtBuffer, hdtGuardsIntact, hdtHash }
+
+const REFERENCE_HASH: i64 = 1748088089
+
+function frame(torque: f64, path: string) -> i64 {
+    let w: i32 = 1440
+    let h: i32 = 900
+    let px: ptr<u8> = hdtBuffer(w, h)
+    let d: ptr<HudDisplay> = hud_display_new(px, w, h, 1.0)
+    let pr: EngParams = eng_params_skyactiv()
+    let live: ptr<EngSys> = eng_sys_new(pr)
+    live.fixed_speed = 1
+    let u: ptr<VizUi> = vizUiNew(dtrCombustionSaloon(), pr)
+    vizUiAttachEngine(u, live)
+    u.shadowSteps = 0
+    u.gb.visible = 1
+    u.pn.visible = 1
+    vizShadowAdvance(u.shadow, 3000.0, 0.6, 24.0, true, 360 * 20)
+    let s: ptr<VizState> = vizStateNew()
+    vizFillEngine(s, u.shadow.sys)
+    s.gear = 3.0
+    s.gear_pending = 3.0
+    s.rpm = 3000.0
+    s.rpm_redline = 7200.0
+    s.rpm_limit = 6500.0
+    s.engine_torque_nm = torque
+    s.clutch_torque_nm = torque
+    s.wheel_w_rl = 60.0
+    s.wheel_w_rr = 59.0
+    s.wheel_w_fl = 60.0
+    s.wheel_w_fr = 60.0
+    s.coolant_c = 88.0
+    s.oil_c = 94.0
+    for i in 0 to 40 step 1 {
+        vizUiUpdate(u, s, 0.0167)
+    }
+    u.pn.theta = 20.0
+    vizUiLayout(u, d, 0)
+    hdClear(d, 0x3A4A5C)
+    vizUiDraw(d, s, u)
+    if path != "" {
+        hdWritePpm(path, px, w, h)
+    }
+    hdtCheck(hdtGuardsIntact(px, w, h), "the views stay in the framebuffer")
+    return hdtHash(px, w, h)
+}
+
+function main() -> i32 {
+    let a: i64 = frame(160.0, "build/viz_frame.ppm")
+    let b: i64 = frame(161.0, "")
+    let a2: i64 = frame(160.0, "")
+    println("frame hash", a, "second state", b)
+    hdtCheck(a == a2, "the same state renders the same pixels")
+    hdtCheck(a != b, "a different torque renders different pixels")
+    hdtCheck(a == REFERENCE_HASH, "the rendered frame matches the reference image hash")
+    return hdtFinish("viz_test_render")
+}

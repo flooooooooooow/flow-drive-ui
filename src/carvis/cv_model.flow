@@ -1,0 +1,243 @@
+# @module carvis.cv_model
+# A car model for the renderer: the body mesh and the wheel mesh at three levels of detail, the dimensions
+# the model was built for, and the hardpoints of the linkage for the visible suspension.
+#
+# There are two sources. cvModelImport reads baked OBJ files (a converted open licence car, see
+# docs/car-visuals.md). cvModelProcedural builds a body of a given style from a CvSpec with carvis.cv_body.
+# Both put the meshes in the vehicle frame (x forward, y up, z right, origin at the centre of mass), so the
+# renderer needs no other offset.
+
+import vehicle.hifi { HvParams }
+import carvis.cv_util { cvAllocF }
+import carvis.cv_mesh { CvMesh, cvMeshNormals, cvMeshFinalize, CV_RIM, CV_BLUR }
+import carvis.cv_mesh { CV_TYRE, CV_WHEEL_MARK, cvMeshVert, cvMeshTri }
+import carvis.cv_obj { cvObjLoad }
+import carvis.cv_spec { CvSpec, cvStyleWindow }
+import carvis.cv_body { cvBuildBody }
+import carvis.cv_wheel { cvBuildWheel }
+import carvis.cv_ao { cvBakeAO, cvBakeWheelAO }
+import carvis.cv_mesh { CV_BODY, CV_UNDER, cvMeshFixWinding, cvBit }
+import carvis.cv_prim { cvPrimTransform, cvPrimDisc }
+
+extern {
+    function sin(x: f64) -> f64
+    function cos(x: f64) -> f64
+}
+
+export struct CvModel {
+    ok: bool,
+    imported: bool,
+    spec: CvSpec,
+    body0: ptr<CvMesh>,
+    body1: ptr<CvMesh>,
+    body2: ptr<CvMesh>,
+    wheel0: ptr<CvMesh>,
+    wheel1: ptr<CvMesh>,
+    wheel2: ptr<CvMesh>,
+    nwin: i32,
+    win: ptr<f64>,
+    susp: ptr<f64>
+}
+
+function cvLodSuffix(part: i32, lod: i32) -> string {
+    if part == 0 {
+        if lod == 0 {
+            return "_body_lod0.obj"
+        }
+        if lod == 1 {
+            return "_body_lod1.obj"
+        }
+        return "_body_lod2.obj"
+    }
+    if lod == 0 {
+        return "_wheel_lod0.obj"
+    }
+    if lod == 1 {
+        return "_wheel_lod1.obj"
+    }
+    return "_wheel_lod2.obj"
+}
+
+function cvShift(m: ptr<CvMesh>, dx: f64, dy: f64) -> void {
+    let r: ptr<f64> = cvAllocF(9)
+    r[0] = 1.0
+    r[4] = 1.0
+    r[8] = 1.0
+    cvPrimTransform(m, 0, m.nv, r, dx, dy, 0.0)
+}
+
+function cvLoadPart(dir: string, name: string, part: i32, lod: i32, dx: f64, dy: f64, crease: f64) -> ptr<CvMesh> {
+    let m: ptr<CvMesh> = cvObjLoad(dir + "/" + name + cvLodSuffix(part, lod))
+    if m == null {
+        return null
+    }
+    # OBJ import uses the parameter channels for texture coordinates. The wheel renderer
+    # uses the first channel to choose vertices that rotate with the hub.
+    if part == 1 {
+        for i in 0 to m.nv {
+            m.par[i * 2] = 1.0
+        }
+    }
+    let l2: f32 = m.nrm[0] * m.nrm[0] + m.nrm[1] * m.nrm[1] + m.nrm[2] * m.nrm[2]
+    if l2 < 0.5 {
+        cvMeshNormals(m, crease)
+    }
+    if dx != 0.0 or dy != 0.0 {
+        cvShift(m, dx, dy)
+    }
+    return m
+}
+
+# Adds the flat blur disc (CV_BLUR) over the rim face of a wheel mesh that has none, sized from the rim
+# vertices. The disc faces +z and spins with the wheel.
+function cvAddBlurDisc(w: ptr<CvMesh>) -> void {
+    if w.gCount[CV_BLUR] > 0 {
+        return
+    }
+    let mut zmax: f64 = -1.0
+    let mut rmax: f64 = 0.0
+    for t in w.gStart[CV_RIM] to w.gStart[CV_RIM] + w.gCount[CV_RIM] {
+        for k in 0 to 3 {
+            let v: i32 = w.idx[t * 3 + k]
+            let z: f64 = w.pos[v * 3 + 2] as f64
+            let r: f64 = sqrt((w.pos[v * 3] as f64) * (w.pos[v * 3] as f64) + (w.pos[v * 3 + 1] as f64) * (w.pos[v * 3 + 1] as f64))
+            if z > zmax {
+                zmax = z
+            }
+            if r > rmax {
+                rmax = r
+            }
+        }
+    }
+    if zmax < 0.0 {
+        return
+    }
+    let v0: i32 = w.nv
+    cvPrimDisc(w, 0.03, rmax * 0.97, zmax + 0.003, 48, CV_BLUR, 1.0)
+    for v in v0 to w.nv {
+        w.nrm[v * 3] = 0.0
+        w.nrm[v * 3 + 1] = 0.0
+        w.nrm[v * 3 + 2] = 1.0
+    }
+    cvMeshFinalize(w)
+}
+
+# Imported wheels have no moving reference mark. Add two short tread bars in a
+# high contrast material so rotation reads from the rear chase camera as well
+# as from the wheel face.
+function cvAddSpinMarks(w: ptr<CvMesh>) -> void {
+    if w == null or w.gCount[CV_WHEEL_MARK] > 0 { return }
+    let mut radius: f64 = 0.0
+    let mut z0: f64 = 1.0e9
+    let mut z1: f64 = -1.0e9
+    for t in w.gStart[CV_TYRE] to w.gStart[CV_TYRE] + w.gCount[CV_TYRE] {
+        for q in 0 to 3 {
+            let v: i32 = w.idx[t * 3 + q]
+            let x: f64 = w.pos[v * 3] as f64
+            let y: f64 = w.pos[v * 3 + 1] as f64
+            let z: f64 = w.pos[v * 3 + 2] as f64
+            let r: f64 = sqrt(x * x + y * y)
+            if r > radius { radius = r }
+            if z < z0 { z0 = z }
+            if z > z1 { z1 = z }
+        }
+    }
+    if radius < 0.05 or z1 <= z0 { return }
+    let mut mark: i32 = 0
+    while mark < 3 {
+        let a0: f64 = if mark == 0 { 0.20 } else { if mark == 1 { 2.30 } else { 4.40 } }
+        let a1: f64 = a0 + 0.42
+        let r: f64 = radius + 0.010
+        let lo: f64 = z0 + (z1 - z0) * 0.08
+        let hi: f64 = z1 - (z1 - z0) * 0.08
+        let base: i32 = w.nv
+        cvMeshVert(w, r * cos(a0), r * sin(a0), lo, 1.0, 0.0)
+        cvMeshVert(w, r * cos(a1), r * sin(a1), lo, 1.0, 0.0)
+        cvMeshVert(w, r * cos(a1), r * sin(a1), hi, 1.0, 0.0)
+        cvMeshVert(w, r * cos(a0), r * sin(a0), hi, 1.0, 0.0)
+        for q in 0 to 4 {
+            let v: i32 = base + q
+            let n: i32 = v * 3
+            let a: f64 = if q == 0 or q == 3 { a0 } else { a1 }
+            w.nrm[n] = cos(a) as f32
+            w.nrm[n + 1] = sin(a) as f32
+            w.nrm[n + 2] = 0.0
+        }
+        cvMeshTri(w, base, base + 1, base + 2, CV_WHEEL_MARK)
+        cvMeshTri(w, base, base + 2, base + 3, CV_WHEEL_MARK)
+        mark = mark + 1
+    }
+    cvMeshFinalize(w)
+}
+
+# Reads NAME_body_lodN.obj and NAME_wheel_lodN.obj from dir. dx and dy move the file frame (ground at y = 0,
+# origin at the middle of the wheelbase) onto the vehicle frame: dx is minus the centre of mass x, dy is
+# minus the centre of mass height. Files that carry no normals get angle weighted normals with the crease
+# angle, which splits vertices at panel edges.
+export function cvModelImport(dir: string, name: string, spec: CvSpec, dx: f64, dy: f64, crease: f64) -> CvModel {
+    let b0: ptr<CvMesh> = cvLoadPart(dir, name, 0, 0, dx, dy, crease)
+    let b1: ptr<CvMesh> = cvLoadPart(dir, name, 0, 1, dx, dy, crease)
+    let b2: ptr<CvMesh> = cvLoadPart(dir, name, 0, 2, dx, dy, crease)
+    let w0: ptr<CvMesh> = cvLoadPart(dir, name, 1, 0, 0.0, 0.0, crease)
+    let w1: ptr<CvMesh> = cvLoadPart(dir, name, 1, 1, 0.0, 0.0, crease)
+    let w2: ptr<CvMesh> = cvLoadPart(dir, name, 1, 2, 0.0, 0.0, crease)
+    if w0 != null and w1 != null and w2 != null {
+        cvAddBlurDisc(w0)
+        cvAddBlurDisc(w1)
+        cvAddBlurDisc(w2)
+        cvAddSpinMarks(w0)
+        cvAddSpinMarks(w1)
+        cvAddSpinMarks(w2)
+    }
+    let ok: bool = b0 != null and b1 != null and b2 != null and w0 != null and w1 != null and w2 != null
+    return CvModel { ok: ok, imported: true, spec: spec, body0: b0, body1: b1, body2: b2, wheel0: w0, wheel1: w1, wheel2: w2,
+                     nwin: 0, win: null, susp: null }
+}
+
+function cvProcBody(sp: CvSpec, lod: i32) -> ptr<CvMesh> {
+    let m: ptr<CvMesh> = cvBuildBody(sp, lod)
+    cvMeshFinalize(m)
+    cvMeshFixWinding(m, cvBit(CV_BODY) | cvBit(CV_UNDER))
+    cvMeshNormals(m, 38.0)
+    for i in 0 to m.nv {
+        m.col[i * 3] = 0.03
+        m.col[i * 3 + 1] = 0.03
+        m.col[i * 3 + 2] = 0.03
+    }
+    return m
+}
+
+# Builds a generated car: the lofted body of the style of sp (carvis.cv_body) at three levels of detail with
+# baked occlusion, the generated wheel, and the window table for the shader masks. The dimensions are exactly
+# those of sp.
+export function cvModelProcedural(sp: CvSpec) -> CvModel {
+    let b0: ptr<CvMesh> = cvProcBody(sp, 0)
+    let b1: ptr<CvMesh> = cvProcBody(sp, 1)
+    let b2: ptr<CvMesh> = cvProcBody(sp, 2)
+    cvBakeAO(b0, b2, sp)
+    cvBakeAO(b1, b2, sp)
+    cvBakeAO(b2, b2, sp)
+    let w0: ptr<CvMesh> = cvBuildWheel(sp, 0)
+    let w1: ptr<CvMesh> = cvBuildWheel(sp, 1)
+    let w2: ptr<CvMesh> = cvBuildWheel(sp, 2)
+    cvMeshFinalize(w0)
+    cvMeshFinalize(w1)
+    cvMeshFinalize(w2)
+    cvMeshNormals(w0, 35.0)
+    cvMeshNormals(w1, 35.0)
+    cvMeshNormals(w2, 35.0)
+    cvBakeWheelAO(w0, sp)
+    cvBakeWheelAO(w1, sp)
+    cvBakeWheelAO(w2, sp)
+    let win: ptr<f64> = cvAllocF(64)
+    let mut n: i32 = 0
+    let tmp: ptr<f64> = cvAllocF(8)
+    while n < 8 and cvStyleWindow(sp, n, tmp) {
+        for i in 0 to 8 {
+            win[n * 8 + i] = tmp[i]
+        }
+        n = n + 1
+    }
+    return CvModel { ok: true, imported: false, spec: sp, body0: b0, body1: b1, body2: b2, wheel0: w0, wheel1: w1, wheel2: w2,
+                     nwin: n, win: win, susp: null }
+}

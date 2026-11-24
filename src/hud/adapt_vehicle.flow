@@ -1,0 +1,122 @@
+# @module hud.adapt_vehicle
+# Fills the HUD telemetry struct from the standalone vehicle model in libraries/vehicle-sim/src/vehicle (the session of
+# vehicle.drivesession). Fields the model does not have stay NaN and the HUD draws them as a dash:
+# tire temperatures and wear, stability control, the clutch pedal, the lights, doors and signals,
+# the cabin values and the race values other than the lap timer. The caller may write those fields
+# after this call. Names carry a hud prefix.
+
+import vehicle.vmath { Vec3d, vec, qrotate, vdot }
+import vehicle.vehicle { VehicleState, VehicleParams, StepDiag, WheelDiag, getWheelDiag, forwardSpeed }
+import vehicle.driveline { drivelineRpm, gearRatio }
+import vehicle.drivesession { DriveSession }
+import hud.telemetry { HudTelemetry, hudTelemetryReset, hudSetWheel, HUD_WHEEL_FZ, HUD_WHEEL_BRAKE, HUD_WHEEL_UTIL }
+
+const HAD_G: f64 = 9.80665
+# Lower heating value of petrol, J/kg, to turn the chemical power of the model into a fuel flow.
+const HAD_LHV: f64 = 43.0e6
+# Steering wheel lock to lock is 900 degrees, 450 degrees each way.
+const HAD_LOCK: f64 = 7.853981633974483
+
+function hadUtil(w: WheelDiag, muX: f64, muY: f64) -> f64 {
+    if w.normal < 50.0 {
+        return 0.0
+    }
+    let ux: f64 = w.fx / (muX * w.normal)
+    let uy: f64 = w.fy / (muY * w.normal)
+    return sqrt(ux * ux + uy * uy)
+}
+
+# Fill every field the standalone model provides. The struct is reset first.
+export function hud_fill_from_session(t: ptr<HudTelemetry>, ss: DriveSession) -> void {
+    hudTelemetryReset(t)
+    let s: VehicleState = ss.state
+    let car: VehicleParams = ss.car
+    let q = s.orientation
+    let fwd: Vec3d = qrotate(q, vec(1.0, 0.0, 0.0))
+    let right: Vec3d = qrotate(q, vec(0.0, 0.0, 1.0))
+    t.time_s = ss.time
+    t.speed_ms = forwardSpeed(s)
+    t.accel_long_ms2 = vdot(s.acceleration, fwd)
+    t.accel_lat_ms2 = -vdot(s.acceleration, right)
+    t.yaw_rate_rads = s.angularVelocity.y
+    t.heading_rad = atan2(-fwd.z, fwd.x)
+    t.pos_x_m = s.position.x
+    t.pos_z_m = s.position.z
+    t.throttle = ss.inputs.throttle
+    t.brake = ss.inputs.brake
+    t.steer_lock_rad = HAD_LOCK
+    t.steer_wheel_rad = s.steer / car.maxSteer * HAD_LOCK
+    t.is_electric = 0.0
+    if ss.electric {
+        t.is_electric = 1.0
+    }
+    t.rpm = drivelineRpm(car.drive, s.drive)
+    t.rpm_idle = car.drive.idleRpm
+    t.rpm_redline = car.drive.redlineRpm
+    t.rpm_shift = car.drive.upshiftRpm
+    t.gear_count = (car.drive.gearCount as f64)
+    if ss.electric {
+        t.gear = 1.0
+        t.gear_count = 1.0
+        t.soc = s.drive.battery.stateOfCharge
+        t.battery_power_w = ss.diag.drive.batteryTerminalPower
+        t.battery_current_a = ss.diag.drive.batteryCurrent
+        t.pack_temp_c = s.drive.batteryTemperature.temperature
+    } else {
+        t.gear = (s.drive.gear as f64)
+        t.fuel_rate_kgs = ss.diag.drive.fuelPower / HAD_LHV
+        # slip of the clutch: engine speed against the speed the wheels impose
+        let spin: f64 = 0.5 * (s.c2.spin + s.c3.spin)
+        let ratio: f64 = gearRatio(car.drive, s.drive.gear)
+        if ratio > 0.0 {
+            t.clutch_slip_rads = t.rpm * 0.10471975511965977 - ratio * spin
+        } else {
+            t.clutch_slip_rads = 0.0
+        }
+    }
+    t.engine_torque_nm = ss.diag.drive.shaftTorque
+    t.engine_power_w = ss.diag.drive.shaftTorque * ss.diag.drive.shaftSpeed
+    let mut maxSlip: f64 = 0.0
+    let mut driveSlip: f64 = 0.0
+    for i in 0 to 4 step 1 {
+        let w: WheelDiag = getWheelDiag(ss.diag, i)
+        hudSetWheel(t, HUD_WHEEL_FZ, i, w.normal)
+        hudSetWheel(t, HUD_WHEEL_UTIL, i, hadUtil(w, car.tire.muX, car.tire.muY))
+        let mut bt: f64 = s.brake0.temperature
+        if i == 1 {
+            bt = s.brake1.temperature
+        } elif i == 2 {
+            bt = s.brake2.temperature
+        } elif i == 3 {
+            bt = s.brake3.temperature
+        }
+        hudSetWheel(t, HUD_WHEEL_BRAKE, i, bt)
+        let sr: f64 = w.slipRatio
+        if sr < 0.0 and -sr > maxSlip {
+            maxSlip = -sr
+        }
+        if sr > driveSlip and i >= 2 {
+            driveSlip = sr
+        }
+    }
+    # the assists act when their slip thresholds are reached while the pedal is down
+    t.abs_active = 0.0
+    t.tc_active = 0.0
+    if ss.assist {
+        if ss.inputs.brake > 0.1 and maxSlip >= 0.9 * car.brake.absSlip {
+            t.abs_active = 1.0
+        }
+        if ss.inputs.throttle > 0.1 and driveSlip >= 0.9 * car.drive.tractionSlip {
+            t.tc_active = 1.0
+        }
+    }
+    t.lap = ((ss.lap.laps + 1) as f64)
+    t.lap_time_s = ss.lap.time
+    if ss.lap.last > 0.0 {
+        t.last_lap_s = ss.lap.last
+    }
+    if ss.lap.best > 0.0 {
+        t.best_lap_s = ss.lap.best
+    }
+    t.track_progress = (ss.near as f64) / (ss.path.count as f64)
+}

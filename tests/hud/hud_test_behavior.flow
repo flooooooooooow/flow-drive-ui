@@ -1,0 +1,491 @@
+# Behaviour of the HUD: needle damping, the redline flash, shift light timing, the delta bar colour,
+# the palettes, night mode and brightness, opacity, fades, units, not available values, keys and
+# every layout at both scales. Pixels are read from a real render.
+#   flow run tests/hud/hud_test_behavior.flow
+
+import hud.draw { HudDisplay, hdAbsF }
+import hud.hud { hud_display_new, hud_draw }
+import hud.state { HudState, hudStateOf }
+import hud.telemetry { HudTelemetry, hudTelemetryNew, hudTelemetryReset, hudHave, hudFieldNames, hudTelemetryCount }
+import hud.config { HudConfig, hudConfigNew, HUD_LAYOUT_COUNT, HUD_LAYOUT_RACE, HUD_LAYOUT_COCKPIT, HUD_LAYOUT_CHASE, HUD_PALETTE_SAFE, HUD_NIGHT_ON, HUD_NIGHT_AUTO, HUD_SPEED_MPH, HUD_TEMP_F, HUD_FUEL_KML, HUD_FUEL_MPG, HUD_W_DEBUG, HUD_W_TACH, HUD_W_ALL }
+import hud.theme { HC_FASTER, HC_SLOWER, HC_THR, HC_BRK, HC_SHIFT_A }
+import hud.ui { hudSpeedOut, hudTempOut, hudFuelOut, hudSpring }
+import hud.dials { hudShiftLit }
+import hud.demo { hudDemoFill, HUD_DEMO_CORNER, HUD_DEMO_REDLINE }
+import hud.keys { hudKeyPress, HUDK_1, HUDK_3, HUDK_0, HUDK_U, HUDK_P, HUDK_PERIOD, HUDK_COMMA, HUDK_I, HUDK_O }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish, hdtBuffer, hdtGuardsIntact, hdtPixel, hdtClear, hdtHash }
+
+const W: i32 = 1440
+const H: i32 = 900
+
+struct Rig {
+    p: ptr<u8>,
+    d: ptr<HudDisplay>,
+    s: ptr<HudState>,
+    t: ptr<HudTelemetry>,
+    c: ptr<HudConfig>,
+    frame: i32
+}
+
+function rigNew(w: i32, h: i32, scale: f64) -> ptr<Rig> {
+    let r: ptr<Rig> = calloc(1, sizeof<Rig>()) as ptr<Rig>
+    r.p = hdtBuffer(w, h)
+    r.d = hud_display_new(r.p, w, h, scale)
+    r.s = hudStateOf(r.d)
+    r.t = hudTelemetryNew()
+    r.c = hudConfigNew()
+    r.frame = 0
+    return r
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# One frame at 60 Hz on a black background.
+function step(r: ptr<Rig>, kind: i32) -> void {
+    hdtClear(r.p, r.d.w, r.d.h)
+    hudDemoFill(r.t, kind, (r.frame as f64) / 60.0)
+    r.frame = r.frame + 1
+}
+
+function draw(r: ptr<Rig>) -> void {
+    hud_draw(r.d, r.t, r.c)
+}
+
+function rgbAt(p: ptr<u8>, w: i32, x: i32, y: i32) -> i32 {
+    let i: i32 = 3 * (y * w + x)
+    return ((p[i] as i32) << 16) | ((p[i + 1] as i32) << 8) | (p[i + 2] as i32)
+}
+
+# Hash of a rectangle of the framebuffer.
+function hashRegion(p: ptr<u8>, w: i32, x0: i32, y0: i32, rw: i32, rh: i32) -> i64 {
+    let mut hh: u64 = 14695981039346656037
+    for y in y0 to y0 + rh step 1 {
+        for x in x0 to x0 + rw step 1 {
+            let i: i32 = 3 * (y * w + x)
+            hh = hh ^ (p[i] as u64)
+            hh = hh * 1099511628211
+            hh = hh ^ (p[i + 1] as u64)
+            hh = hh * 1099511628211
+            hh = hh ^ (p[i + 2] as u64)
+            hh = hh * 1099511628211
+        }
+    }
+    return (hh & 2147483647) as i64
+}
+
+function scaleRgb(c: i32, num: i32, den: i32) -> i32 {
+    let r: i32 = ((c >> 16) & 255) * num / den
+    let g: i32 = ((c >> 8) & 255) * num / den
+    let b: i32 = (c & 255) * num / den
+    return (r << 16) | (g << 8) | b
+}
+
+function chanDiff(a: i32, b: i32) -> i32 {
+    let dr: i32 = ((a >> 16) & 255) - ((b >> 16) & 255)
+    let dg: i32 = ((a >> 8) & 255) - ((b >> 8) & 255)
+    let db: i32 = (a & 255) - (b & 255)
+    let mut m: i32 = dr
+    if m < 0 { m = -m }
+    if dg > m { m = dg }
+    if -dg > m { m = -dg }
+    if db > m { m = db }
+    if -db > m { m = -db }
+    return m
+}
+
+function testDamping() -> void {
+    # the response of the needle spring to a step: no jump, a small overshoot, then rest
+    let x: ptr<f64> = calloc(2, 8) as ptr<f64>
+    x[0] = 1000.0
+    x[1] = 0.0
+    let mut peak: f64 = 0.0
+    let mut first: f64 = 0.0
+    let mut at500: f64 = 0.0
+    for i in 0 to 120 step 1 {
+        hudSpring(&x[0], &x[1], 6000.0, 1.0 / 60.0, 26.0, 0.78)
+        if i == 0 {
+            first = x[0]
+        }
+        if x[0] > peak {
+            peak = x[0]
+        }
+        if i == 29 {
+            at500 = x[0]
+        }
+    }
+    hdtCheck(first < 3000.0, "the needle does not jump in one frame")
+    hdtCheck(peak > 6000.0 and peak < 6000.0 + 0.03 * 5000.0, "overshoot below 3 percent of the step")
+    hdtNear(at500, 6000.0, 60.0, "within 1.2 percent of the step after half a second")
+    hdtNear(x[0], 6000.0, 1.0, "at rest on the target")
+    # a long frame stays stable: one step of 0.1 s gives the same limit
+    let y: ptr<f64> = calloc(2, 8) as ptr<f64>
+    y[0] = 0.0
+    y[1] = 0.0
+    for i in 0 to 30 step 1 {
+        hudSpring(&y[0], &y[1], 1.0, 0.1, 26.0, 0.78)
+    }
+    hdtNear(y[0], 1.0, 0.001, "stable with a frame time of 0.1 s")
+}
+
+function testShiftLights() -> void {
+    hdtCheck(hudShiftLit(11, 0.86, 3000.0, 6700.0) == 0, "no shift light at 3000 rpm")
+    hdtCheck(hudShiftLit(11, 0.86, 5700.0, 6700.0) == 0, "no light just below the start")
+    hdtCheck(hudShiftLit(11, 0.86, 5800.0, 6700.0) == 1, "one light just above the start")
+    hdtCheck(hudShiftLit(11, 0.86, 6700.0, 6700.0) == 11, "all lights at the shift point")
+    hdtCheck(hudShiftLit(11, 0.86, 7100.0, 6700.0) == 11, "all lights above the shift point")
+    let mut last: i32 = 0
+    let mut ok: bool = true
+    for rpm in 5000 to 7000 step 25 {
+        let k: i32 = hudShiftLit(11, 0.86, rpm as f64, 6700.0)
+        if k < last {
+            ok = false
+        }
+        last = k
+    }
+    hdtCheck(ok, "the lit count never falls as the rpm rises")
+    # timing: the flash holds for 0.2 s after the rpm falls below the shift point
+    let r: ptr<Rig> = rigNew(W, H, 1.0)
+    for i in 0 to 30 step 1 {
+        step(r, HUD_DEMO_REDLINE)
+        r.t.rpm = 6800.0
+        draw(r)
+    }
+    hdtCheck(r.s.shiftHold > 0.15, "the hold is set at the shift point")
+    let mut held: i32 = 0
+    for i in 0 to 30 step 1 {
+        step(r, HUD_DEMO_REDLINE)
+        r.t.rpm = 4000.0
+        draw(r)
+        if r.s.shiftHold > 0.0 {
+            held = held + 1
+        }
+    }
+    hdtCheck(held >= 11 and held <= 13, "the hold lasts 0.2 s at 60 frames a second")
+}
+
+function testRedlineFlash() -> void {
+    # at the redline the red zone alternates between two states five times a second
+    let r: ptr<Rig> = rigNew(W, H, 1.0)
+    let mut seen: i32 = 0
+    let mut changes: i32 = 0
+    let mut prev: i64 = 0
+    for i in 0 to 90 step 1 {
+        step(r, HUD_DEMO_REDLINE)
+        r.t.rpm = 7500.0
+        draw(r)
+        if i >= 30 {
+            let h: i64 = hashRegion(r.p, W, 260, 540, 300, 300)
+            if h != prev {
+                changes = changes + 1
+            }
+            prev = h
+        }
+    }
+    hdtCheck(changes >= 8 and changes <= 14, "the tachometer changes about ten times in a second of flashing")
+    let q: ptr<Rig> = rigNew(W, H, 1.0)
+    q.c.redline_flash = 0
+    let mut still: i32 = 0
+    let mut pv: i64 = 0
+    for i in 0 to 90 step 1 {
+        step(q, HUD_DEMO_REDLINE)
+        q.t.rpm = 7500.0
+        q.c.layout = HUD_LAYOUT_COCKPIT
+        draw(q)
+        if i >= 60 {
+            let h: i64 = hashRegion(q.p, W, 260, 540, 300, 300)
+            if h == pv {
+                still = still + 1
+            }
+            pv = h
+        }
+    }
+    hdtCheck(still >= 25, "with the flash off the tachometer holds still")
+}
+
+function testDelta() -> void {
+    let r: ptr<Rig> = rigNew(W, H, 1.0)
+    r.c.layout = HUD_LAYOUT_RACE
+    for i in 0 to 120 step 1 {
+        step(r, HUD_DEMO_CORNER)
+        r.t.delta_s = -0.5
+        draw(r)
+    }
+    # the bar is at x 630 to 792 (panel at 560 plus 70, width 320 - 70 - 88), y 168 to 180
+    let faster: i32 = rgbAt(r.p, W, 700, 174)
+    let want: i32 = r.s.pal[HC_FASTER]
+    hdtCheck(chanDiff(faster, want) <= 3, "a faster lap fills the bar to the left in the faster colour")
+    hdtCheck(chanDiff(rgbAt(r.p, W, 740, 174), r.s.pal[HC_FASTER]) > 20, "nothing on the right when faster")
+    let q: ptr<Rig> = rigNew(W, H, 1.0)
+    q.c.layout = HUD_LAYOUT_RACE
+    for i in 0 to 120 step 1 {
+        step(q, HUD_DEMO_CORNER)
+        q.t.delta_s = 0.5
+        draw(q)
+    }
+    hdtCheck(chanDiff(rgbAt(q.p, W, 740, 174), q.s.pal[HC_SLOWER]) <= 3, "a slower lap fills the bar to the right in the slower colour")
+    hdtCheck(q.s.pal[HC_FASTER] != q.s.pal[HC_SLOWER], "the two delta colours differ")
+}
+
+function testPaletteNightOpacity() -> void {
+    let a: ptr<Rig> = rigNew(W, H, 1.0)
+    let b: ptr<Rig> = rigNew(W, H, 1.0)
+    b.c.palette = HUD_PALETTE_SAFE
+    for i in 0 to 120 step 1 {
+        step(a, HUD_DEMO_CORNER)
+        draw(a)
+        step(b, HUD_DEMO_CORNER)
+        draw(b)
+    }
+    hdtCheck(a.s.pal[HC_THR] != b.s.pal[HC_THR], "the safe palette changes the throttle colour")
+    hdtCheck(a.s.pal[HC_THR] != a.s.pal[HC_BRK], "throttle and brake differ in the default palette")
+    # in the safe palette, throttle and brake differ strongly in blue against red: the red channel and
+    # the blue channel orderings are opposite, so a red-green colour blind viewer still sees a contrast
+    let tb: i32 = b.s.pal[HC_THR]
+    let bb: i32 = b.s.pal[HC_BRK]
+    hdtCheck((tb & 255) > (bb & 255) and ((bb >> 16) & 255) > ((tb >> 16) & 255), "safe throttle is blue, safe brake is orange")
+    hdtCheck(hdtHash(a.p, W, H) != hdtHash(b.p, W, H), "the palettes render differently")
+    # night mode scales the colours
+    let n: ptr<Rig> = rigNew(W, H, 1.0)
+    n.c.night = HUD_NIGHT_ON
+    for i in 0 to 120 step 1 {
+        step(n, HUD_DEMO_CORNER)
+        draw(n)
+    }
+    hdtNear(n.s.bright, 0.45, 0.001, "night mode dims to 0.45")
+    hdtCheck(n.s.night, "night flag")
+    # the same pixel of the speed arc is dimmer at night
+    let day: i32 = rgbAt(a.p, W, 1030 - 140, 690)
+    let night: i32 = rgbAt(n.p, W, 1030 - 140, 690)
+    hdtCheck(((night >> 8) & 255) < ((day >> 8) & 255) * 6 / 10 + 5, "a speed arc pixel is dimmer at night")
+    # automatic night follows the clock and the light sensor
+    let m: ptr<Rig> = rigNew(W, H, 1.0)
+    m.c.night = HUD_NIGHT_AUTO
+    step(m, HUD_DEMO_CORNER)
+    m.t.ambient_light = 0.9
+    draw(m)
+    hdtCheck(not m.s.night, "automatic night is off in daylight")
+    step(m, HUD_DEMO_CORNER)
+    m.t.ambient_light = 0.1
+    draw(m)
+    hdtCheck(m.s.night, "automatic night is on in the dark")
+    step(m, HUD_DEMO_CORNER)
+    m.t.ambient_light = 0.0 / 0.0
+    m.t.clock_s = 23.0 * 3600.0
+    draw(m)
+    hdtCheck(m.s.night, "automatic night is on late in the evening by the clock")
+    # auto brightness follows the light sensor
+    let q: ptr<Rig> = rigNew(W, H, 1.0)
+    q.c.auto_brightness = 1
+    step(q, HUD_DEMO_CORNER)
+    q.t.ambient_light = 0.0
+    draw(q)
+    hdtNear(q.s.bright, 0.4, 0.001, "auto brightness at no light")
+    step(q, HUD_DEMO_CORNER)
+    q.t.ambient_light = 1.0
+    draw(q)
+    hdtNear(q.s.bright, 1.0, 0.001, "auto brightness in full light")
+    # opacity: the HUD fades toward the background
+    let o: ptr<Rig> = rigNew(W, H, 1.0)
+    o.c.opacity = 0.5
+    for i in 0 to 120 step 1 {
+        step(o, HUD_DEMO_CORNER)
+        draw(o)
+    }
+    let full: i32 = rgbAt(a.p, W, 1030 - 140, 690)
+    let half: i32 = rgbAt(o.p, W, 1030 - 140, 690)
+    let fg: i32 = (full >> 8) & 255
+    let hg: i32 = (half >> 8) & 255
+    hdtCheck(hg * 100 < fg * 75 and hg * 100 > fg * 40, "half opacity gives between 40 and 75 percent of the pixel value (the layers below are dark but not black)")
+}
+
+function testFade() -> void {
+    # a widget appears over fade_seconds: the pixel brightens monotonically
+    let r: ptr<Rig> = rigNew(W, H, 1.0)
+    r.c.layout = HUD_LAYOUT_CHASE
+    let mut last: i32 = -1
+    let mut mono: bool = true
+    let mut start: i32 = 0
+    let mut endv: i32 = 0
+    for i in 0 to 30 step 1 {
+        step(r, HUD_DEMO_CORNER)
+        draw(r)
+        let v: i32 = (rgbAt(r.p, W, 665, 864) >> 8) & 255
+        if i == 0 { start = v }
+        if v < last { mono = false }
+        last = v
+        endv = v
+    }
+    hdtCheck(mono, "the fade-in never goes back")
+    hdtCheck(endv > start + 40, "the widget is brighter once faded in")
+    # switching a widget off fades it out over the next frames
+    let g: ptr<Rig> = rigNew(W, H, 1.0)
+    for i in 0 to 60 step 1 {
+        step(g, HUD_DEMO_CORNER)
+        draw(g)
+    }
+    let before: i32 = (rgbAt(g.p, W, 410 - 140, 690) >> 8) & 255
+    g.c.widgets = HUD_W_ALL - HUD_W_TACH
+    step(g, HUD_DEMO_CORNER)
+    draw(g)
+    let mid: i32 = (rgbAt(g.p, W, 410 - 140, 690) >> 8) & 255
+    for i in 0 to 30 step 1 {
+        step(g, HUD_DEMO_CORNER)
+        draw(g)
+    }
+    let gone: i32 = (rgbAt(g.p, W, 410 - 140, 690) >> 8) & 255
+    hdtCheck(mid > 0 and mid < before + 1, "one frame after switching off the widget is still partly there")
+    hdtCheck(gone < 30 and before > 150, "the widget is gone after the fade")
+}
+
+function testUnits() -> void {
+    let c: ptr<HudConfig> = hudConfigNew()
+    hdtNear(hudSpeedOut(c, 27.77778), 100.0, 0.001, "27.78 m/s is 100 km/h")
+    c.speed_unit = HUD_SPEED_MPH
+    hdtNear(hudSpeedOut(c, 26.8224), 60.0, 0.001, "26.82 m/s is 60 mph")
+    hdtNear(hudTempOut(c, 100.0), 100.0, 0.001, "temperature stays Celsius until asked")
+    c.temp_unit = HUD_TEMP_F
+    hdtNear(hudTempOut(c, 100.0), 212.0, 0.001, "100 C is 212 F")
+    hdtNear(hudTempOut(c, -40.0), -40.0, 0.001, "-40 is the same in both")
+    c.fuel_unit = HUD_FUEL_KML
+    hdtNear(hudFuelOut(c, 8.0), 12.5, 0.001, "8 L/100 km is 12.5 km/L")
+    c.fuel_unit = HUD_FUEL_MPG
+    hdtNear(hudFuelOut(c, 8.0), 29.40, 0.01, "8 L/100 km is 29.4 mpg")
+}
+
+function testNotAvailable() -> void {
+    # a telemetry struct with nothing in it: every layout draws without error and the guards hold
+    for l in 0 to HUD_LAYOUT_COUNT step 1 {
+        let r: ptr<Rig> = rigNew(W, H, 1.0)
+        r.c.layout = l
+        r.c.widgets = HUD_W_ALL
+        for i in 0 to 20 step 1 {
+            hdtClear(r.p, W, H)
+            hudTelemetryReset(r.t)
+            draw(r)
+        }
+        hdtCheck(hdtGuardsIntact(r.p, W, H), "an empty telemetry struct stays in the framebuffer")
+    }
+    # a dash is drawn where a value is missing: the speed readout differs between 0 and not available
+    let a: ptr<Rig> = rigNew(W, H, 1.0)
+    let b: ptr<Rig> = rigNew(W, H, 1.0)
+    a.c.layout = HUD_LAYOUT_CHASE
+    b.c.layout = HUD_LAYOUT_CHASE
+    for i in 0 to 30 step 1 {
+        step(a, HUD_DEMO_CORNER)
+        a.t.speed_ms = 0.0
+        draw(a)
+        step(b, HUD_DEMO_CORNER)
+        b.t.speed_ms = 0.0 / 0.0
+        draw(b)
+    }
+    hdtCheck(hdtHash(a.p, W, H) != hdtHash(b.p, W, H), "a missing speed is drawn differently from zero")
+    # all four tires missing the temperature: no crash, and the colour of the dash is grey
+    hdtCheck(hudHave(a.t.speed_ms) and not hudHave(b.t.speed_ms), "the NaN convention")
+}
+
+function streq2(a: ptr<u8>, ai: i32, n: i32, b: ptr<u8>, bi: i32) -> bool {
+    for i in 0 to n step 1 {
+        if a[ai + i] != b[bi + i] {
+            return false
+        }
+    }
+    return true
+}
+
+function testFieldNames() -> void {
+    let names: string = hudFieldNames()
+    let b: ptr<u8> = names as ptr<u8>
+    let mut n: i32 = 1
+    let mut i: i32 = 0
+    while b[i] != 0 {
+        if b[i] == 44 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    hdtCheck(n == hudTelemetryCount(), "the field name list has one name per field")
+}
+
+function testKeys() -> void {
+    let c: ptr<HudConfig> = hudConfigNew()
+    hdtCheck(hudKeyPress(c, HUDK_3) and c.layout == 2, "key 3 is the race layout")
+    hudKeyPress(c, HUDK_1)
+    hdtCheck(c.layout == 0, "key 1 is the cockpit")
+    hudKeyPress(c, HUDK_U)
+    hdtCheck(c.speed_unit == 1, "U toggles the speed unit")
+    hudKeyPress(c, HUDK_U)
+    hdtCheck(c.speed_unit == 0, "U toggles back")
+    hudKeyPress(c, HUDK_P)
+    hdtCheck(c.palette == 1, "P toggles the palette")
+    hudKeyPress(c, HUDK_I)
+    hudKeyPress(c, HUDK_I)
+    hudKeyPress(c, HUDK_I)
+    hdtCheck(c.night == 0, "I cycles night mode through three states")
+    hudKeyPress(c, HUDK_O)
+    hdtNear(c.opacity, 0.75, 0.001, "O steps the opacity down")
+    hudKeyPress(c, HUDK_PERIOD)
+    hudKeyPress(c, HUDK_PERIOD)
+    hdtCheck(c.mfd_page == 2, "the period key advances the page")
+    hudKeyPress(c, HUDK_COMMA)
+    hudKeyPress(c, HUDK_COMMA)
+    hudKeyPress(c, HUDK_COMMA)
+    hdtCheck(c.mfd_page == 3, "the comma key goes back and wraps")
+    hudKeyPress(c, HUDK_0)
+    hdtCheck(c.visible == 0, "0 hides the HUD")
+    hdtCheck(not hudKeyPress(c, 99), "other keys are not taken")
+}
+
+function testLayouts() -> void {
+    # every layout at both scales and an odd size: the guards hold and the layouts differ
+    let hashes: ptr<i64> = calloc(5, 8) as ptr<i64>
+    for l in 0 to HUD_LAYOUT_COUNT step 1 {
+        let r: ptr<Rig> = rigNew(W, H, 1.0)
+        r.c.layout = l
+        for i in 0 to 60 step 1 {
+            step(r, HUD_DEMO_CORNER)
+            draw(r)
+        }
+        hdtCheck(hdtGuardsIntact(r.p, W, H), "layout stays in the framebuffer at scale 1")
+        hashes[l] = hdtHash(r.p, W, H)
+        let q: ptr<Rig> = rigNew(2880, 1800, 2.0)
+        q.c.layout = l
+        for i in 0 to 12 step 1 {
+            step(q, HUD_DEMO_CORNER)
+            draw(q)
+        }
+        hdtCheck(hdtGuardsIntact(q.p, 2880, 1800), "layout stays in the framebuffer at scale 2")
+        let o: ptr<Rig> = rigNew(721, 453, 2.0)
+        o.c.layout = l
+        for i in 0 to 12 step 1 {
+            step(o, HUD_DEMO_CORNER)
+            draw(o)
+        }
+        hdtCheck(hdtGuardsIntact(o.p, 721, 453), "layout stays in the framebuffer at an odd size")
+    }
+    let mut distinct: bool = true
+    for a in 0 to 5 step 1 {
+        for b in a + 1 to 5 step 1 {
+            if hashes[a] == hashes[b] {
+                distinct = false
+            }
+        }
+    }
+    hdtCheck(distinct, "the five layouts render differently")
+}
+
+function main() -> i32 {
+    testDamping()
+    testShiftLights()
+    testRedlineFlash()
+    testDelta()
+    testPaletteNightOpacity()
+    testFade()
+    testUnits()
+    testNotAvailable()
+    testFieldNames()
+    testKeys()
+    testLayouts()
+    return hdtFinish("hud_test_behavior")
+}

@@ -1,0 +1,84 @@
+# @module carvis.cv_subdiv
+# Catmull-Clark subdivision (Catmull and Clark, 1978) of a structured quad grid that is closed in the
+# second direction and open in the first. The lofted car body is such a grid: nu stations along the car and
+# nv points round each cross section.
+#
+# A grid is a flat f64 array, five channels per point: x, y, z, then two surface parameters (u, v). The
+# position follows the Catmull-Clark rules with the boundary rule on the first and last station. The two
+# parameters are refined linearly, so a mask defined in (u, v) keeps its meaning on every level.
+
+import carvis.cv_util { cvAllocF }
+
+export const CV_CH: i32 = 5
+
+function cvCcIdx(i: i32, j: i32, nv: i32) -> i32 {
+    let mut jj: i32 = j
+    if jj < 0 {
+        jj = jj + nv
+    }
+    if jj >= nv {
+        jj = jj - nv
+    }
+    return (i * nv + jj) * CV_CH
+}
+
+# One subdivision step. src is nu by nv, dst must hold (2 nu - 1) by (2 nv) points.
+export function cvCcStep(src: ptr<f64>, nu: i32, nv: i32, dst: ptr<f64>) -> void {
+    let nf: i32 = (nu - 1) * nv
+    let face: ptr<f64> = cvAllocF(nf * CV_CH)
+    for i in 0 to nu - 1 {
+        for j in 0 to nv {
+            for c in 0 to CV_CH {
+                face[(i * nv + j) * CV_CH + c] = 0.25 * (src[cvCcIdx(i, j, nv) + c] + src[cvCcIdx(i + 1, j, nv) + c] + src[cvCcIdx(i, j + 1, nv) + c] + src[cvCcIdx(i + 1, j + 1, nv) + c])
+            }
+        }
+    }
+    let nv2: i32 = nv * 2
+    for i in 0 to nu {
+        for j in 0 to nv {
+            let p: i32 = cvCcIdx(i, j, nv)
+            let boundary: bool = i == 0 or i == nu - 1
+            # vertex point
+            let dv: i32 = ((2 * i) * nv2 + 2 * j) * CV_CH
+            for c in 0 to CV_CH {
+                if c < 3 {
+                    if boundary {
+                        dst[dv + c] = (src[cvCcIdx(i, j - 1, nv) + c] + 6.0 * src[p + c] + src[cvCcIdx(i, j + 1, nv) + c]) / 8.0
+                    } else {
+                        let fa: f64 = 0.25 * (face[cvCcIdx(i - 1, j - 1, nv) + c] + face[cvCcIdx(i - 1, j, nv) + c] + face[cvCcIdx(i, j - 1, nv) + c] + face[cvCcIdx(i, j, nv) + c])
+                        let ra: f64 = 0.5 * src[p + c] + 0.125 * (src[cvCcIdx(i - 1, j, nv) + c] + src[cvCcIdx(i + 1, j, nv) + c] + src[cvCcIdx(i, j - 1, nv) + c] + src[cvCcIdx(i, j + 1, nv) + c])
+                        dst[dv + c] = (fa + 2.0 * ra + src[p + c]) / 4.0
+                    }
+                } else {
+                    dst[dv + c] = src[p + c]
+                }
+            }
+            # edge point along the ring (between j and j + 1)
+            let de: i32 = ((2 * i) * nv2 + 2 * j + 1) * CV_CH
+            let q: i32 = cvCcIdx(i, j + 1, nv)
+            for c in 0 to CV_CH {
+                if c < 3 and !boundary {
+                    dst[de + c] = 0.25 * (src[p + c] + src[q + c] + face[cvCcIdx(i - 1, j, nv) + c] + face[cvCcIdx(i, j, nv) + c])
+                } else {
+                    dst[de + c] = 0.5 * (src[p + c] + src[q + c])
+                }
+            }
+            if i < nu - 1 {
+                # edge point along the car (between i and i + 1)
+                let du: i32 = ((2 * i + 1) * nv2 + 2 * j) * CV_CH
+                let r: i32 = cvCcIdx(i + 1, j, nv)
+                for c in 0 to CV_CH {
+                    if c < 3 {
+                        dst[du + c] = 0.25 * (src[p + c] + src[r + c] + face[cvCcIdx(i, j - 1, nv) + c] + face[cvCcIdx(i, j, nv) + c])
+                    } else {
+                        dst[du + c] = 0.5 * (src[p + c] + src[r + c])
+                    }
+                }
+                let df: i32 = ((2 * i + 1) * nv2 + 2 * j + 1) * CV_CH
+                for c in 0 to CV_CH {
+                    dst[df + c] = face[(i * nv + j) * CV_CH + c]
+                }
+            }
+        }
+    }
+}

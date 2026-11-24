@@ -1,0 +1,36 @@
+{
+ "front": {
+  "antiDive": 5.838271,
+  "antiSquat": -11.676543,
+  "bumpSteer": -35.937004,
+  "camber": 0.0,
+  "camberGain": -19.266598,
+  "caster": 5.376705,
+  "kpi": 10.00798,
+  "motionRatio": 0.519364,
+  "rcHeight": 0.162348,
+  "rcMigration": -2.229167,
+  "scrub": 0.005099,
+  "springLength": 0.511468,
+  "steerRatio": 421.30944,
+  "toe": -0.0,
+  "trail": 0.01216
+ },
+ "rear": {
+  "antiDive": 5.846538,
+  "antiSquat": -0.0,
+  "bumpSteer": -35.937004,
+  "camber": 0.0,
+  "camberGain": -19.266598,
+  "caster": 5.376705,
+  "kpi": 10.00798,
+  "motionRatio": 0.519364,
+  "rcHeight": 0.162446,
+  "rcMigration": -2.228457,
+  "scrub": 0.005035,
+  "springLength": 0.511468,
+  "steerRatio": 0.0,
+  "toe": -0.0,
+  "trail": 0.012195
+ }
+}

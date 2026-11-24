@@ -1,0 +1,71 @@
+# @module hud.adapt_hifi
+# Fills the HUD telemetry struct from the research-grade vehicle model (vehicle.hifi), with the same
+# channels and units as the telemetry recorder in vehicle.metrics.telemetry (docs/vehicle-metrics.md).
+# Fields the model does not have stay NaN: tire wear, the lights, doors and signals, the cabin
+# values, the race values other than those the caller passes, the motor and pack temperatures and
+# the coolant, oil and intake temperatures (the engine thermal state lives in engine.eng_engine and
+# is not part of the vehicle state). Names carry a hud prefix.
+
+import vehicle.vmath { Vec3d, vec }
+import vehicle.hifi { HvParams, HvState, HvDiag, HvInput, HvWheel, HvCorner, hvGetWheel, hvGetCorner }
+import vehicle.metrics.rig { rgSpeed, rgHeading, rgYawRate, rgLateralAccel, rgLongAccel, rgSideslip }
+import hud.telemetry { HudTelemetry, hudTelemetryReset, hudSetWheel, HUD_WHEEL_FZ, HUD_WHEEL_SURFACE, HUD_WHEEL_CARCASS, HUD_WHEEL_PRESSURE, HUD_WHEEL_BRAKE, HUD_WHEEL_UTIL }
+
+const HAH_LHV: f64 = 43.0e6
+
+# Fill every field the research model provides. fuelUsed is the kilograms burned since the start,
+# which the telemetry recorder integrates (telStep); pass NaN when it is not tracked. The struct is
+# reset first.
+export function hud_fill_from_hifi(t: ptr<HudTelemetry>, s: HvState, d: HvDiag, u: HvInput, p: HvParams, fuelUsed: f64) -> void {
+    hudTelemetryReset(t)
+    t.time_s = s.time
+    t.speed_ms = rgSpeed(s)
+    t.accel_long_ms2 = rgLongAccel(s)
+    t.accel_lat_ms2 = rgLateralAccel(s)
+    t.yaw_rate_rads = rgYawRate(s)
+    t.sideslip_rad = rgSideslip(s)
+    t.heading_rad = rgHeading(s)
+    t.pos_x_m = s.position.x
+    t.pos_z_m = s.position.z
+    t.throttle = u.throttle
+    t.brake = u.brake
+    # the research model takes the clutch pedal as 0 engaged to 1 released, and -1 for the automatic clutch
+    if u.clutch >= 0.0 {
+        t.clutch = 1.0 - u.clutch
+    }
+    t.steer_wheel_rad = s.steer.wheel
+    t.steer_lock_rad = 7.853981633974483
+    t.rpm = d.drive.rpm
+    t.rpm_idle = p.drive.idleRpm
+    t.rpm_redline = p.drive.redlineRpm
+    t.rpm_shift = p.drive.upshiftRpm
+    t.gear = (d.drive.gear as f64)
+    t.gear_count = (p.drive.gearCount as f64)
+    t.clutch_slip_rads = d.drive.clutchSlip
+    t.engine_torque_nm = d.drive.engineTorque
+    t.engine_power_w = d.drive.enginePower
+    t.is_electric = 0.0
+    if p.drive.kind == 1 {
+        t.is_electric = 1.0
+        t.soc = d.drive.soc
+        t.battery_power_w = d.drive.batteryPower
+        t.battery_current_a = d.drive.batteryCurrent
+    } else {
+        t.fuel_rate_kgs = d.drive.fuelRate
+        t.fuel_used_kg = fuelUsed
+    }
+    for i in 0 to 4 step 1 {
+        let w: HvWheel = hvGetWheel(d, i)
+        let ux: f64 = w.fx / (w.muX * w.fz + 1.0)
+        let uy: f64 = w.fy / (w.muY * w.fz + 1.0)
+        hudSetWheel(t, HUD_WHEEL_FZ, i, w.fz)
+        hudSetWheel(t, HUD_WHEEL_SURFACE, i, w.surface)
+        hudSetWheel(t, HUD_WHEEL_CARCASS, i, w.carcass)
+        hudSetWheel(t, HUD_WHEEL_PRESSURE, i, w.pressure)
+        hudSetWheel(t, HUD_WHEEL_BRAKE, i, w.brakeTemperature)
+        hudSetWheel(t, HUD_WHEEL_UTIL, i, sqrt(ux * ux + uy * uy))
+    }
+    t.abs_active = (d.brake.absActive as f64)
+    t.tc_active = (d.brake.tcsActive as f64)
+    t.esc_active = (d.brake.escActive as f64)
+}

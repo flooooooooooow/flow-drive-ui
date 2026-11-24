@@ -1,0 +1,159 @@
+# @module carvis.cv_susp
+# The visible suspension: wishbones, tie rod, damper and coil spring at each corner, built every frame from
+# the solved pose of the wheel, so the links follow the travel and steering of the physics model.
+#
+# The chassis points (arm pivots, tie rod inner point, spring top) come from the KinSpec of the corner and are
+# copied into the model by cvModelSetLinkage. The upright points (ball joints, tie rod outer point) are the
+# design offsets from the wheel centre carried by the pose rotation, which is how the kinematic solver
+# defines the upright. The spring bottom sits on the lower arm, 55 percent of the way from the middle of the
+# two pivots to the ball joint. The coil is a helix of short round tubes. Everything is one mesh in group
+# CV_SUSP in the vehicle frame.
+
+import vehicle.vmath { Vec3d, Mat3d, vec, vadd, vsub, vscale, vdot, vcross, vlen, vnorm, mvec }
+import vehicle.hifi { HvParams, HvState, HvCorner }
+import vehicle.kinematics { KinSpec }
+import carvis.cv_mesh { CvMesh, cvMeshNew, cvMeshVert, cvMeshTri, CV_SUSP }
+import carvis.cv_util { cvAllocF }
+import carvis.cv_model { CvModel }
+
+const SU_N: i32 = 27
+
+function suPut(o: ptr<f64>, i: i32, v: Vec3d) -> void {
+    o[i * 3] = v.x
+    o[i * 3 + 1] = v.y
+    o[i * 3 + 2] = v.z
+}
+
+function suGet(o: ptr<f64>, i: i32) -> Vec3d {
+    return vec(o[i * 3], o[i * 3 + 1], o[i * 3 + 2])
+}
+
+# Copies the linkage points of the four corners of p into the model: per corner nine points (upper front,
+# upper rear, lower front, lower rear, tie rod inner, spring top, upper ball joint offset, lower ball joint
+# offset, tie rod outer offset).
+export function cvModelSetLinkage(m: ptr<CvModel>, p: HvParams) -> void {
+    m.susp = cvAllocF(4 * SU_N + 4)
+    for c in 0 to 4 {
+        let mut k: KinSpec = p.k0
+        if c == 1 {
+            k = p.k1
+        }
+        if c == 2 {
+            k = p.k2
+        }
+        if c == 3 {
+            k = p.k3
+        }
+        let o: ptr<f64> = &m.susp[c * SU_N]
+        suPut(o, 0, k.uf)
+        suPut(o, 1, k.ur)
+        suPut(o, 2, k.lf)
+        suPut(o, 3, k.lr)
+        suPut(o, 4, k.tri)
+        suPut(o, 5, k.strutTop)
+        suPut(o, 6, k.lUbj)
+        suPut(o, 7, k.lLbj)
+        suPut(o, 8, k.lTro)
+    }
+}
+
+# A round tube from a to b with radial normals, no end caps (the ends sit inside other parts).
+function suTube(me: ptr<CvMesh>, a: Vec3d, b: Vec3d, r: f64, segs: i32) -> void {
+    let d: Vec3d = vsub(b, a)
+    let l: f64 = vlen(d)
+    if l < 1.0e-5 or me.nv + 2 * segs >= me.capV or me.nt + 2 * segs >= me.capT {
+        return
+    }
+    let t: Vec3d = vscale(d, 1.0 / l)
+    let mut h: Vec3d = vec(0.0, 1.0, 0.0)
+    if t.y > 0.9 or t.y < -0.9 {
+        h = vec(1.0, 0.0, 0.0)
+    }
+    let u: Vec3d = vnorm(vcross(t, h))
+    let w: Vec3d = vcross(t, u)
+    let v0: i32 = me.nv
+    for e in 0 to 2 {
+        let c: Vec3d = if e == 0 { a } else { b }
+        for k in 0 to segs {
+            let ang: f64 = 6.283185307179586 * (k as f64) / (segs as f64)
+            let ca: f64 = cos(ang)
+            let sa: f64 = sin(ang)
+            let n: Vec3d = vadd(vscale(u, ca), vscale(w, sa))
+            let i: i32 = cvMeshVert(me, c.x + n.x * r, c.y + n.y * r, c.z + n.z * r, 0.0, 0.0)
+            me.nrm[i * 3] = n.x as f32
+            me.nrm[i * 3 + 1] = n.y as f32
+            me.nrm[i * 3 + 2] = n.z as f32
+            me.col[i * 3] = 0.3
+            me.col[i * 3 + 1] = 0.3
+            me.col[i * 3 + 2] = 0.32
+        }
+    }
+    for k in 0 to segs {
+        let k1: i32 = (k + 1) % segs
+        cvMeshTri(me, v0 + k, v0 + segs + k, v0 + segs + k1, CV_SUSP)
+        cvMeshTri(me, v0 + k, v0 + segs + k1, v0 + k1, CV_SUSP)
+    }
+}
+
+function suSpring(me: ptr<CvMesh>, top: Vec3d, bot: Vec3d) -> void {
+    let d: Vec3d = vsub(top, bot)
+    let l: f64 = vlen(d)
+    if l < 1.0e-3 {
+        return
+    }
+    let t: Vec3d = vscale(d, 1.0 / l)
+    let mut h: Vec3d = vec(1.0, 0.0, 0.0)
+    if t.x > 0.9 or t.x < -0.9 {
+        h = vec(0.0, 0.0, 1.0)
+    }
+    let u: Vec3d = vnorm(vcross(t, h))
+    let w: Vec3d = vcross(t, u)
+    let turns: f64 = 6.0
+    let n: i32 = 42
+    let mut prev: Vec3d = vadd(bot, vscale(u, 0.05))
+    for i in 1 to n + 1 {
+        let f: f64 = (i as f64) / (n as f64)
+        let a: f64 = 6.283185307179586 * turns * f
+        let c: Vec3d = vadd(vadd(bot, vscale(t, l * (0.04 + 0.92 * f))), vadd(vscale(u, 0.05 * cos(a)), vscale(w, 0.05 * sin(a))))
+        suTube(me, prev, c, 0.0065, 5)
+        prev = c
+    }
+}
+
+# Fills me with the suspension of the four corners of the state s. me is cleared first.
+export function cvSuspBuild(m: ptr<CvModel>, s: HvState, me: ptr<CvMesh>) -> void {
+    me.nv = 0
+    me.nt = 0
+    if m.susp == null {
+        return
+    }
+    for c in 0 to 4 {
+        let mut cr: HvCorner = s.c0
+        if c == 1 {
+            cr = s.c1
+        }
+        if c == 2 {
+            cr = s.c2
+        }
+        if c == 3 {
+            cr = s.c3
+        }
+        let o: ptr<f64> = &m.susp[c * SU_N]
+        let wc: Vec3d = cr.pose.wc
+        let ubj: Vec3d = vadd(wc, mvec(cr.pose.rot, suGet(o, 6)))
+        let lbj: Vec3d = vadd(wc, mvec(cr.pose.rot, suGet(o, 7)))
+        let tro: Vec3d = vadd(wc, mvec(cr.pose.rot, suGet(o, 8)))
+        suTube(me, suGet(o, 0), ubj, 0.011, 6)
+        suTube(me, suGet(o, 1), ubj, 0.011, 6)
+        suTube(me, suGet(o, 2), lbj, 0.014, 6)
+        suTube(me, suGet(o, 3), lbj, 0.014, 6)
+        suTube(me, suGet(o, 4), tro, 0.008, 5)
+        let pm: Vec3d = vscale(vadd(suGet(o, 2), suGet(o, 3)), 0.5)
+        let bot: Vec3d = vadd(vscale(pm, 0.45), vscale(lbj, 0.55))
+        let top: Vec3d = suGet(o, 5)
+        let mid: Vec3d = vadd(bot, vscale(vsub(top, bot), 0.45))
+        suTube(me, bot, mid, 0.024, 8)
+        suTube(me, mid, top, 0.012, 6)
+        suSpring(me, top, bot)
+    }
+}

@@ -1,0 +1,209 @@
+# @module hud.demo_app
+# The application side of the demonstrations: the values a game keeps that no vehicle model
+# provides. Odometer and trip meter, the fuel level, a simple engine thermal model for the coolant,
+# the oil and the intake air, the clock, the lights and signals, and the lap sectors and the delta
+# against the best lap. Everything here is synthetic and only used by the examples. Names carry a hud
+# prefix.
+
+import hud.telemetry { HudTelemetry, hudHave }
+
+const HDA_BINS: i32 = 120
+
+export struct HudDemoApp {
+    odo: f64,
+    trip: f64,
+    fuelKg: f64,
+    fuelKg0: f64,
+    fuelTank: f64,
+    coolant: f64,
+    oil: f64,
+    intake: f64,
+    clock: f64,
+    lapPrev: i32,
+    sectorNow: i32,
+    secStart: f64,
+    secTimes: ptr<f64>,
+    bestSec: ptr<f64>,
+    curLap: ptr<f64>,
+    refLap: ptr<f64>,
+    haveRef: bool,
+    bestLap: f64,
+    signalHold: f64,
+    signalSide: i32
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export function hudDemoAppNew() -> ptr<HudDemoApp> {
+    let a: ptr<HudDemoApp> = calloc(1, sizeof<HudDemoApp>()) as ptr<HudDemoApp>
+    a.odo = 12834000.0
+    a.trip = 142300.0
+    a.fuelTank = 45.0
+    a.fuelKg = 142.3 * 9.8 / 100.0 * 0.745
+    a.fuelKg0 = a.fuelKg
+    a.coolant = 86.0
+    a.oil = 92.0
+    a.intake = 38.0
+    a.clock = 14.0 * 3600.0 + 32.0 * 60.0
+    a.lapPrev = 1
+    a.secTimes = calloc(3, 8) as ptr<f64>
+    a.bestSec = calloc(3, 8) as ptr<f64>
+    a.curLap = calloc(HDA_BINS as i64, 8) as ptr<f64>
+    a.refLap = calloc(HDA_BINS as i64, 8) as ptr<f64>
+    for i in 0 to 3 step 1 {
+        a.secTimes[i] = 0.0 / 0.0
+        a.bestSec[i] = 0.0 / 0.0
+    }
+    a.bestLap = 0.0
+    return a
+}
+
+# Advance by dt seconds with the telemetry of this frame (filled by an adapter): distance, fuel,
+# engine temperatures, laps and sectors.
+export function hudDemoAppStep(a: ptr<HudDemoApp>, t: ptr<HudTelemetry>, dt: f64) -> void {
+    let v: f64 = t.speed_ms
+    a.odo = a.odo + v * dt
+    a.trip = a.trip + v * dt
+    a.clock = a.clock + dt
+    if hudHave(t.fuel_rate_kgs) {
+        a.fuelKg = a.fuelKg + t.fuel_rate_kgs * dt
+    }
+    # engine heat: load and rpm warm it, the thermostat holds the coolant near 90 C
+    let load: f64 = 0.0
+    if hudHave(t.throttle) {
+        load = t.throttle
+    }
+    let rpm: f64 = 800.0
+    if hudHave(t.rpm) {
+        rpm = t.rpm
+    }
+    let heat: f64 = 0.8 + 6.0 * load * rpm / 7000.0
+    let cool: f64 = 0.012 * (a.coolant - 20.0) * (0.5 + 0.5 * hudClamp((a.coolant - 82.0) / 10.0)) + 0.0006 * v * (a.coolant - 20.0)
+    a.coolant = a.coolant + (heat - cool) * dt * 0.9
+    a.oil = a.oil + ((a.coolant + 12.0 + 18.0 * load) - a.oil) * dt * 0.05
+    a.intake = a.intake + ((28.0 + 22.0 * load) - a.intake) * dt * 0.2
+    # a driver who signals while turning and for a moment after
+    if hudHave(t.steer_wheel_rad) {
+        if t.steer_wheel_rad > 0.5 {
+            a.signalSide = 1
+            a.signalHold = 1.6
+        } elif t.steer_wheel_rad < -0.5 {
+            a.signalSide = 2
+            a.signalHold = 1.6
+        } else {
+            a.signalHold = a.signalHold - dt
+        }
+    }
+    # laps, sectors, delta
+    let progress: f64 = t.track_progress
+    let lap: i32 = (t.lap as i32)
+    if lap != a.lapPrev {
+        # a lap has been completed: store it as the reference if it is the best so far
+        let last: f64 = t.last_lap_s
+        if last > 0.0 and (a.bestLap <= 0.0 or last <= a.bestLap + 1.0e-9) {
+            a.bestLap = last
+            for i in 0 to HDA_BINS step 1 {
+                a.refLap[i] = a.curLap[i]
+            }
+            a.haveRef = true
+            for i in 0 to 3 step 1 {
+                if hudHave(a.secTimes[i]) {
+                    a.bestSec[i] = a.secTimes[i]
+                }
+            }
+        }
+        for i in 0 to 3 step 1 {
+            a.secTimes[i] = 0.0 / 0.0
+        }
+        a.sectorNow = 0
+        a.secStart = 0.0
+        a.lapPrev = lap
+    }
+    let sec: i32 = hudClampI((progress * 3.0) as i32, 0, 2)
+    if sec != a.sectorNow {
+        if sec > a.sectorNow {
+            a.secTimes[a.sectorNow] = t.lap_time_s - a.secStart
+            a.secStart = t.lap_time_s
+        }
+        a.sectorNow = sec
+    }
+    let bin: i32 = hudClampI((progress * (HDA_BINS as f64)) as i32, 0, HDA_BINS - 1)
+    a.curLap[bin] = t.lap_time_s
+}
+
+function hudClamp(v: f64) -> f64 {
+    if v < 0.0 {
+        return 0.0
+    }
+    if v > 1.0 {
+        return 1.0
+    }
+    return v
+}
+
+function hudClampI(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+# Write the application fields into the telemetry struct after an adapter has filled the rest.
+export function hudDemoAppFill(a: ptr<HudDemoApp>, t: ptr<HudTelemetry>) -> void {
+    t.odo_m = a.odo
+    t.trip_m = a.trip
+    t.clock_s = a.clock
+    t.outside_c = 18.0
+    t.ambient_light = 0.9
+    if not hudHave(t.is_electric) or t.is_electric < 0.5 {
+        t.fuel_used_kg = a.fuelKg
+        t.fuel_level = 0.62 - (a.fuelKg - a.fuelKg0) / 0.745 / a.fuelTank
+        t.coolant_c = a.coolant
+        t.oil_c = a.oil
+        t.intake_c = a.intake
+        t.oil_pressure_kpa = 150.0 + 0.04 * t.rpm
+        t.boost_kpa = 0.0 / 0.0
+        t.check_engine = 0.0
+        t.oil_pressure_low = 0.0
+    } else {
+        t.motor_temp_c = 40.0 + 0.5 * (a.coolant - 40.0)
+    }
+    t.battery_warning = 0.0
+    t.handbrake_on = 0.0
+    t.seatbelt_open = 0.0
+    t.door_open = 0.0
+    t.lights_low = 1.0
+    t.lights_high = 0.0
+    t.damage = 0.0
+    t.turn_left = 0.0
+    t.turn_right = 0.0
+    if a.signalHold > 0.0 {
+        if a.signalSide == 1 {
+            t.turn_left = 1.0
+        } else {
+            t.turn_right = 1.0
+        }
+    }
+    t.sector = (a.sectorNow as f64)
+    t.sector1_s = a.secTimes[0]
+    t.sector2_s = a.secTimes[1]
+    t.sector3_s = a.secTimes[2]
+    t.best_sector1_s = a.bestSec[0]
+    t.best_sector2_s = a.bestSec[1]
+    t.best_sector3_s = a.bestSec[2]
+    if a.haveRef {
+        let bin: i32 = hudClampI((t.track_progress * (HDA_BINS as f64)) as i32, 0, HDA_BINS - 1)
+        if a.refLap[bin] > 0.0 {
+            t.delta_s = t.lap_time_s - a.refLap[bin]
+        }
+    }
+    t.position = 3.0
+    t.field_size = 12.0
+    t.gap_ahead_s = 1.84
+    t.gap_behind_s = 0.62
+}

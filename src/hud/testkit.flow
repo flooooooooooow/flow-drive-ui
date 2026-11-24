@@ -1,0 +1,98 @@
+# @module hud.testkit
+# Small helpers for the HUD tests: a failure counter, a framebuffer with guard bands, and coverage sums.
+
+import hud.draw { HudDisplay, hdNew, hdClear, hdColor, hdAbsF }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function memset(p: ptr<void>, v: i32, n: i64) -> ptr<void>
+}
+
+export const HDT_GUARD: i32 = 4096
+
+let mut hdt_fails: i32 = 0
+let mut hdt_checks: i32 = 0
+
+export function hdtCheck(ok: bool, name: string) -> void {
+    hdt_checks = hdt_checks + 1
+    if not ok {
+        hdt_fails = hdt_fails + 1
+        println("FAIL", name)
+    }
+}
+
+export function hdtNear(v: f64, want: f64, tol: f64, name: string) -> void {
+    hdt_checks = hdt_checks + 1
+    if hdAbsF(v - want) > tol {
+        hdt_fails = hdt_fails + 1
+        println("FAIL", name, "got", v, "want", want, "tol", tol)
+    }
+}
+
+export function hdtFailures() -> i32 {
+    return hdt_fails
+}
+
+export function hdtChecks() -> i32 {
+    return hdt_checks
+}
+
+# The test epilogue: prints the PASS line the runners look for and returns the exit code.
+export function hdtFinish(name: string) -> i32 {
+    if hdt_fails == 0 {
+        println("PASS", name, hdt_checks, "checks")
+        return 0
+    }
+    println("FAILED", name, hdt_fails, "of", hdt_checks)
+    return 1
+}
+
+# A zeroed buffer of w * h * 3 bytes with HDT_GUARD guard bytes before and after, set to 0xA5.
+# The returned pointer is the first pixel byte.
+export function hdtBuffer(w: i32, h: i32) -> ptr<u8> {
+    let n: i32 = w * h * 3 + 2 * HDT_GUARD
+    let raw: ptr<u8> = calloc(n as i64, 1) as ptr<u8>
+    memset(raw as ptr<void>, 165, n as i64)
+    let p: ptr<u8> = &raw[HDT_GUARD]
+    memset(p as ptr<void>, 0, (w * h * 3) as i64)
+    return p
+}
+
+export function hdtGuardsIntact(p: ptr<u8>, w: i32, h: i32) -> bool {
+    for i in 0 to HDT_GUARD step 1 {
+        if p[-1 - i] != 165 {
+            return false
+        }
+        if p[w * h * 3 + i] != 165 {
+            return false
+        }
+    }
+    return true
+}
+
+# Sum of the red channel over the buffer divided by 255: the covered area for white paint on black.
+export function hdtSum(p: ptr<u8>, w: i32, h: i32) -> f64 {
+    let mut s: f64 = 0.0
+    for i in 0 to w * h step 1 {
+        s = s + (p[3 * i] as f64)
+    }
+    return s / 255.0
+}
+
+export function hdtPixel(p: ptr<u8>, w: i32, x: i32, y: i32) -> i32 {
+    return p[3 * (y * w + x)] as i32
+}
+
+export function hdtClear(p: ptr<u8>, w: i32, h: i32) -> void {
+    memset(p as ptr<void>, 0, (w * h * 3) as i64)
+}
+
+# 64 bit FNV-1a hash of the pixel bytes, folded to 31 bits so it prints as a plain integer.
+export function hdtHash(p: ptr<u8>, w: i32, h: i32) -> i64 {
+    let mut hh: u64 = 14695981039346656037
+    for i in 0 to w * h * 3 step 1 {
+        hh = hh ^ (p[i] as u64)
+        hh = hh * 1099511628211
+    }
+    return (hh & 2147483647) as i64
+}

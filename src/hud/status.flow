@@ -1,0 +1,528 @@
+# @module hud.status
+# Warning lights, turn signals, odometer and clock, the race widgets (lap timer, sectors, delta
+# bar, position, track minimap), the scrolling graphs and the debug panel. Names carry a hud prefix.
+
+import hud.draw { HudDisplay, HudDisplay, hdColor, hdGradient, hdRRect, hdRect, hdRectAA, hdLine, hdArc, hdCircle, hdPoly, hdTriangle, hdClip, hdClipReset, hdClampF, hdMinF, hdMaxF, hdAbsF, hdRoundI, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdText, hdTextWidth, hdNum, hdNumPad, hdClock, hdDelta, hdJoin, HD_FACE_REGULAR, HD_FACE_BOLD, HD_LEFT, HD_CENTER, HD_RIGHT, HD_BASE, HD_MID, HD_TOP }
+import hud.state { HudState, HUD_HIST_N, HUD_HIST_RATE, HUD_CH_SPEED, HUD_CH_THROTTLE, HUD_CH_BRAKE, HUD_CH_STEER, HUD_CH_FZ0, HUD_FT_N, hudHistAt }
+import hud.config { HudConfig }
+import hud.telemetry { HudTelemetry, hudHave }
+import hud.theme { hudLabel, HL_ODO, HL_TRIP, HL_LAP, HL_LAST, HL_BEST, HL_DELTA, HL_SECTOR, HL_POS, HL_GAP_AHEAD, HL_GAP_BEHIND, HL_FRAME, HL_PHYSICS, HL_HUD, HL_RESOLUTION, HL_DRAW_DIST, HL_SPEED, HL_THROTTLE, HL_BRAKE, HL_STEER, HL_LOAD, HC_TEXT, HC_DIM, HC_FAINT, HC_ACCENT, HC_GOOD, HC_WARN, HC_BAD, HC_INFO, HC_THR, HC_BRK, HC_EDGE, HC_GRID, HC_BEST, HC_FASTER, HC_SLOWER, HC_NEEDLE }
+import hud.ui { hudCol, hudRole, hudLerpRgb, hudDash, hudCaption, hudValue, hudPanel, hudLamp, hudIcon, hudSpeedOut, hudSpeedUnit, hudDistOut, hudDistUnit, hudTempOut, hudTempUnit, HUD_G, HUD_ICON_ENGINE, HUD_ICON_OIL, HUD_ICON_BATTERY, HUD_ICON_HANDBRAKE, HUD_ICON_ABS, HUD_ICON_TC, HUD_ICON_ESC, HUD_ICON_BELT, HUD_ICON_DOOR, HUD_ICON_LOW, HUD_ICON_HIGH, HUD_ICON_TURN_L, HUD_ICON_TURN_R, HUD_ICON_DAMAGE }
+
+# ---- warning lights, signals, trip ---------------------------------------------------------------
+
+# The warning light cluster: check engine, oil pressure, battery, handbrake, ABS, traction, stability,
+# seat belt, door, damage, low beam and high beam, in a grid of cols columns. A light that is not
+# available is drawn dim like one that is off.
+export function hudWarnings(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, size: f64, cols: i32) -> void {
+    let kinds: array<i32, 12> = [HUD_ICON_ENGINE, HUD_ICON_OIL, HUD_ICON_BATTERY, HUD_ICON_HANDBRAKE, HUD_ICON_ABS, HUD_ICON_TC, HUD_ICON_ESC, HUD_ICON_BELT, HUD_ICON_DOOR, HUD_ICON_DAMAGE, HUD_ICON_LOW, HUD_ICON_HIGH]
+    let vals: array<f64, 12> = [t.check_engine, t.oil_pressure_low, t.battery_warning, t.handbrake_on, t.abs_active, t.tc_active, t.esc_active, t.seatbelt_open, t.door_open, 0.0, t.lights_low, t.lights_high]
+    let roles: array<i32, 12> = [HC_WARN, HC_BAD, HC_BAD, HC_BAD, HC_WARN, HC_WARN, HC_WARN, HC_BAD, HC_WARN, HC_BAD, HC_GOOD, HC_INFO]
+    let mut dmg: f64 = vals[9]
+    if hudHave(t.damage) {
+        dmg = 0.0
+        if t.damage >= 0.5 {
+            dmg = 1.0
+        }
+    } else {
+        dmg = 0.0 / 0.0
+    }
+    let step: f64 = size * 1.35
+    let rows: i32 = (12 + cols - 1) / cols
+    let x0: f64 = cx - 0.5 * ((cols - 1) as f64) * step
+    let y0: f64 = cy - 0.5 * ((rows - 1) as f64) * step
+    for i in 0 to 12 step 1 {
+        let col: i32 = i % cols
+        let row: i32 = i / cols
+        let mut v: f64 = vals[i]
+        if i == 9 {
+            v = dmg
+        }
+        hudLamp(d, s, kinds[i], x0 + (col as f64) * step, y0 + (row as f64) * step, size, v, roles[i])
+    }
+}
+
+# Turn signal arrows that blink together at 1.5 Hz while a signal or the hazard lights are on.
+export function hudSignals(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, size: f64, spread: f64) -> void {
+    let phase: f64 = s.blinkT * 1.5
+    let on: bool = (phase - floor(phase)) < 0.5
+    let hz: bool = hudHave(t.hazard) and t.hazard >= 0.5
+    let mut l: f64 = 0.0
+    let mut r: f64 = 0.0
+    if hudHave(t.turn_left) and t.turn_left >= 0.5 {
+        l = 1.0
+    }
+    if hudHave(t.turn_right) and t.turn_right >= 0.5 {
+        r = 1.0
+    }
+    if hz {
+        l = 1.0
+        r = 1.0
+    }
+    if not on {
+        l = 0.0
+        r = 0.0
+    }
+    hudLamp(d, s, HUD_ICON_TURN_L, cx - spread, cy, size, l, HC_GOOD)
+    hudLamp(d, s, HUD_ICON_TURN_R, cx + spread, cy, size, r, HC_GOOD)
+}
+
+export function hudAnyWarning(t: ptr<HudTelemetry>) -> bool {
+    let v: array<f64, 9> = [t.check_engine, t.oil_pressure_low, t.battery_warning, t.handbrake_on, t.abs_active, t.tc_active, t.esc_active, t.seatbelt_open, t.door_open]
+    for i in 0 to 9 step 1 {
+        if hudHave(v[i]) and v[i] >= 0.5 {
+            return true
+        }
+    }
+    if hudHave(t.damage) and t.damage >= 0.5 {
+        return true
+    }
+    return false
+}
+
+function hudHm(sec: f64) -> string {
+    let total: f64 = floor(sec / 60.0)
+    let h: f64 = floor(total / 60.0)
+    let m: f64 = total - h * 60.0
+    let hh: f64 = h - floor(h / 24.0) * 24.0
+    return hdJoin(hdNumPad(hh, 2), hdJoin(":", hdNumPad(m, 2)))
+}
+
+# Odometer and trip meter: a caption on the left and the distance with its unit on the right, in
+# an area w points wide.
+export function hudOdo(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64) -> void {
+    let unit: string = hudDistUnit(s, c)
+    hudCaption(d, s, x, y + 11.0, hudLabel(s, HL_ODO), 10.0, HD_LEFT | HD_BASE)
+    hudCaption(d, s, x, y + 35.0, hudLabel(s, HL_TRIP), 10.0, HD_LEFT | HD_BASE)
+    hudCaption(d, s, x + w, y + 11.0, unit, 9.5, HD_RIGHT | HD_BASE)
+    hudCaption(d, s, x + w, y + 35.0, unit, 9.5, HD_RIGHT | HD_BASE)
+    let uw: f64 = hdTextWidth(unit, 9.5, HD_FACE_REGULAR) + 5.0
+    if hudHave(t.odo_m) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x + w - uw, y + 12.0, hdNum(hudDistOut(c, t.odo_m), 0), 14.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w - uw, y + 12.0, 14.0, HD_RIGHT)
+    }
+    if hudHave(t.trip_m) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x + w - uw, y + 36.0, hdNum(hudDistOut(c, t.trip_m), 1), 14.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w - uw, y + 36.0, 14.0, HD_RIGHT)
+    }
+}
+
+# The clock and the outside temperature side by side, right aligned at x.
+export function hudClockTemp(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64) -> void {
+    if hudHave(t.outside_c) {
+        hudCol(d, s, HC_DIM, 1.0)
+        hdText(d, x, y, hdJoin(hdNum(hudTempOut(c, t.outside_c), 0), hudTempUnit(c)), 11.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x, y, 11.0, HD_RIGHT)
+    }
+    if hudHave(t.clock_s) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x - 52.0, y, hudHm(t.clock_s), 11.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x - 52.0, y, 11.0, HD_RIGHT)
+    }
+}
+
+# ---- race widgets --------------------------------------------------------------------------------
+
+function hudSectorBox(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, x: f64, y: f64, w: f64, h: f64, index: i32, time: f64, best: f64, current: bool) -> void {
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdRRect(d, x, y, w, h, 4.0, 0.0)
+    hudCaption(d, s, x + 8.0, y + h * 0.5 + 4.0, hdJoin(hudLabel(s, HL_SECTOR), hdNum((index + 1) as f64, 0)), 10.0, HD_LEFT | HD_BASE)
+    if hudHave(time) {
+        let mut role: i32 = HC_TEXT
+        if hudHave(best) {
+            if time <= best + 0.0005 {
+                role = HC_BEST
+            } elif time < best + 0.3 {
+                role = HC_FASTER
+            } else {
+                role = HC_SLOWER
+            }
+        }
+        hudCol(d, s, role, 1.0)
+        hdText(d, x + w - 8.0, y + h * 0.5 + 4.5, hdNum(time, 3), 12.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w - 8.0, y + h * 0.5 + 4.5, 12.0, HD_RIGHT)
+    }
+    if current {
+        hudCol(d, s, HC_ACCENT, 1.0)
+        hdRect(d, x + 4.0, y + h - 2.0, w - 8.0, 2.0)
+    }
+}
+
+# The delta bar: faster than the best lap fills to the left, slower to the right, over one second
+# each way. Colours come from the palette so the colour blind setting changes them.
+export function hudDeltaBar(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdRRect(d, x, y, w, h, h * 0.5, 0.0)
+    let mid: f64 = x + w * 0.5
+    if hudHave(t.delta_s) {
+        let v: f64 = hdClampF(s.deltaV, -1.0, 1.0)
+        if v < 0.0 {
+            hudCol(d, s, HC_FASTER, 1.0)
+            hdRectAA(d, mid + v * w * 0.5, y, -v * w * 0.5, h)
+        } else {
+            hudCol(d, s, HC_SLOWER, 1.0)
+            hdRectAA(d, mid, y, v * w * 0.5, h)
+        }
+    }
+    hudCol(d, s, HC_TEXT, 0.9)
+    hdRect(d, mid - 0.5, y - 2.0, 1.0, h + 4.0)
+}
+
+# Lap timer panel: lap number, lap time, last and best, three sector boxes and the delta bar.
+export function hudLapPanel(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64) -> void {
+    let h: f64 = 176.0
+    hudPanel(d, s, c, x, y, w, h, 12.0)
+    let cx: f64 = x + w * 0.5
+    hudCaption(d, s, x + 16.0, y + 24.0, hudLabel(s, HL_LAP), 11.0, HD_LEFT | HD_BASE)
+    if hudHave(t.lap) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x + 16.0 + hdTextWidth(hudLabel(s, HL_LAP), 11.0, HD_FACE_REGULAR) + 6.0, y + 24.0, hdNum(t.lap, 0), 16.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, x + 50.0, y + 24.0, 16.0, HD_LEFT)
+    }
+    if hudHave(t.lap_time_s) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, cx, y + 76.0, hdClock(t.lap_time_s, 3), 44.0, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+    } else {
+        hudDash(d, s, cx, y + 76.0, 44.0, HD_CENTER)
+    }
+    # last and best
+    hudCaption(d, s, x + 16.0, y + 100.0, hudLabel(s, HL_LAST), 10.0, HD_LEFT | HD_BASE)
+    if hudHave(t.last_lap_s) and t.last_lap_s > 0.0 {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, x + 52.0, y + 100.0, hdClock(t.last_lap_s, 3), 13.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, x + 52.0, y + 100.0, 13.0, HD_LEFT)
+    }
+    hudCaption(d, s, x + w * 0.5 + 8.0, y + 100.0, hudLabel(s, HL_BEST), 10.0, HD_LEFT | HD_BASE)
+    if hudHave(t.best_lap_s) and t.best_lap_s > 0.0 {
+        hudCol(d, s, HC_BEST, 1.0)
+        hdText(d, x + w * 0.5 + 44.0, y + 100.0, hdClock(t.best_lap_s, 3), 13.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w * 0.5 + 44.0, y + 100.0, 13.0, HD_LEFT)
+    }
+    # sectors
+    let gap: f64 = 6.0
+    let bw: f64 = (w - 32.0 - 2.0 * gap) / 3.0
+    let cur: i32 = hdRoundI(t.sector)
+    let times: array<f64, 3> = [t.sector1_s, t.sector2_s, t.sector3_s]
+    let bests: array<f64, 3> = [t.best_sector1_s, t.best_sector2_s, t.best_sector3_s]
+    for i in 0 to 3 step 1 {
+        let isCur: bool = hudHave(t.sector) and cur == i
+        hudSectorBox(d, s, c, x + 16.0 + (i as f64) * (bw + gap), y + 112.0, bw, 24.0, i, times[i], bests[i], isCur)
+    }
+    # delta
+    hudCaption(d, s, x + 16.0, y + 158.0, hudLabel(s, HL_DELTA), 10.0, HD_LEFT | HD_BASE)
+    hudDeltaBar(d, s, c, t, x + 70.0, y + 148.0, w - 70.0 - 88.0, 12.0)
+    if hudHave(t.delta_s) {
+        let mut role: i32 = HC_FASTER
+        if t.delta_s > 0.0 {
+            role = HC_SLOWER
+        }
+        hudCol(d, s, role, 1.0)
+        hdText(d, x + w - 16.0, y + 160.0, hdDelta(t.delta_s, 3), 14.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w - 16.0, y + 160.0, 14.0, HD_RIGHT)
+    }
+}
+
+# Race position with the gaps to the cars ahead and behind.
+export function hudPosition(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64) -> void {
+    hudPanel(d, s, c, x, y, w, 118.0, 12.0)
+    hudCaption(d, s, x + 16.0, y + 24.0, hudLabel(s, HL_POS), 11.0, HD_LEFT | HD_BASE)
+    if hudHave(t.position) {
+        hudCol(d, s, HC_TEXT, 1.0)
+        let pw: f64 = hdText(d, x + 16.0, y + 72.0, hdNum(t.position, 0), 48.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+        if hudHave(t.field_size) {
+            hudCaption(d, s, x + 16.0 + pw + 6.0, y + 72.0, hdJoin("/ ", hdNum(t.field_size, 0)), 18.0, HD_LEFT | HD_BASE)
+        }
+    } else {
+        hudDash(d, s, x + 16.0, y + 72.0, 48.0, HD_LEFT)
+    }
+    hudCaption(d, s, x + 16.0, y + 94.0, hudLabel(s, HL_GAP_AHEAD), 10.0, HD_LEFT | HD_BASE)
+    hudCaption(d, s, x + 16.0, y + 110.0, hudLabel(s, HL_GAP_BEHIND), 10.0, HD_LEFT | HD_BASE)
+    if hudHave(t.gap_ahead_s) {
+        hudCol(d, s, HC_FASTER, 1.0)
+        hdText(d, x + w - 16.0, y + 94.0, hdDelta(-t.gap_ahead_s, 2), 12.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w - 16.0, y + 94.0, 12.0, HD_RIGHT)
+    }
+    if hudHave(t.gap_behind_s) {
+        hudCol(d, s, HC_SLOWER, 1.0)
+        hdText(d, x + w - 16.0, y + 110.0, hdDelta(t.gap_behind_s, 2), 12.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+    } else {
+        hudDash(d, s, x + w - 16.0, y + 110.0, 12.0, HD_RIGHT)
+    }
+}
+
+# Track minimap from the road centre line, north up with x to the right and z down. Draws the
+# car as an arrow and the opponents as dots.
+export function hudMinimap(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, h: f64) -> void {
+    hudPanel(d, s, c, x, y, w, h, 12.0)
+    if s.trkN < 2 {
+        hudDash(d, s, x + w * 0.5, y + h * 0.5 + 8.0, 22.0, HD_CENTER)
+        return
+    }
+    let pad: f64 = 20.0
+    let dx: f64 = hdMaxF(s.trkMaxX - s.trkMinX, 1.0)
+    let dz: f64 = hdMaxF(s.trkMaxZ - s.trkMinZ, 1.0)
+    let sc: f64 = hdMinF((w - 2.0 * pad) / dx, (h - 2.0 * pad) / dz)
+    let ox: f64 = x + 0.5 * w - 0.5 * (s.trkMinX + s.trkMaxX) * sc
+    let oz: f64 = y + 0.5 * h - 0.5 * (s.trkMinZ + s.trkMaxZ) * sc
+    hdClip(d, x + 2.0, y + 2.0, w - 4.0, h - 4.0)
+    let n: i32 = s.trkN
+    # border pass, then the road
+    for pass in 0 to 2 step 1 {
+        if pass == 0 {
+            hdColor(d, 0x050709, 0.9)
+        } else {
+            hdColor(d, 0x7A8696, 1.0)
+        }
+        let lw: f64 = 7.0 - 3.6 * (pass as f64)
+        # at most about 160 segments are drawn, however many points the outline has
+        let mut stride: i32 = 1
+        while n / stride > 160 {
+            stride = stride + 1
+        }
+        let mut i: i32 = 0
+        while i < n - 1 + s.trkClosed {
+            let mut j: i32 = i + stride
+            if j > n - 1 + s.trkClosed {
+                j = n - 1 + s.trkClosed
+            }
+            let a: i32 = i % n
+            let b: i32 = j % n
+            hdLine(d, ox + s.trkX[a] * sc, oz + s.trkZ[a] * sc, ox + s.trkX[b] * sc, oz + s.trkZ[b] * sc, lw, HD_CAP_ROUND)
+            i = j
+        }
+    }
+    # start line
+    hdColor(d, 0xFFFFFF, 1.0)
+    let a: f64 = atan2(s.trkZ[1] - s.trkZ[0], s.trkX[1] - s.trkX[0]) + 1.5707963267948966
+    hdLine(d, ox + s.trkX[0] * sc - cos(a) * 5.0, oz + s.trkZ[0] * sc - sin(a) * 5.0, ox + s.trkX[0] * sc + cos(a) * 5.0, oz + s.trkZ[0] * sc + sin(a) * 5.0, 2.0, HD_CAP_BUTT)
+    for i in 0 to s.oppN step 1 {
+        hudCol(d, s, HC_INFO, 1.0)
+        hdCircle(d, ox + s.oppX[i] * sc, oz + s.oppZ[i] * sc, 3.6)
+    }
+    if hudHave(t.pos_x_m) and hudHave(t.pos_z_m) {
+        let cx: f64 = ox + t.pos_x_m * sc
+        let cz: f64 = oz + t.pos_z_m * sc
+        let mut hd: f64 = 0.0
+        if hudHave(t.heading_rad) {
+            hd = t.heading_rad
+        }
+        # yaw is positive to the left, and z points to the right of the start heading
+        let fx: f64 = cos(hd)
+        let fz: f64 = -sin(hd)
+        let px: f64 = -fz
+        let pz: f64 = fx
+        hdColor(d, hudRole(s, HC_NEEDLE), 0.3)
+        hdCircle(d, cx, cz, 11.0)
+        hdColor(d, hudRole(s, HC_NEEDLE), 1.0)
+        hdTriangle(d, cx + fx * 8.0, cz + fz * 8.0, cx - fx * 5.0 + px * 5.0, cz - fz * 5.0 + pz * 5.0, cx - fx * 5.0 - px * 5.0, cz - fz * 5.0 - pz * 5.0)
+    }
+    hdClipReset(d)
+}
+
+# ---- graphs --------------------------------------------------------------------------------------
+
+# Plot one history channel as a line over the last 10 seconds. lo and hi set the vertical range.
+function hudPlot(d: ptr<HudDisplay>, s: ptr<HudState>, ch: i32, x: f64, y: f64, w: f64, h: f64, lo: f64, hi: f64, scale: f64, role: i32, fill: bool, lw: f64) -> void {
+    let n: i32 = s.hCount
+    if n < 2 {
+        return
+    }
+    let dxs: f64 = w / ((HUD_HIST_N - 1) as f64)
+    let mut px: f64 = 0.0
+    let mut py: f64 = 0.0
+    let base: f64 = x + w - ((n - 1) as f64) * dxs
+    hdColor(d, hudRole(s, role), 1.0)
+    # oldest sample at the left, every second sample, and always the newest one
+    let mut i: i32 = 0
+    let mut first: bool = true
+    while i < n + 1 {
+        let mut idx: i32 = i
+        if idx > n - 1 {
+            if i - 2 == n - 1 {
+                break
+            }
+            idx = n - 1
+        }
+        let v: f64 = hudHistAt(s, ch, n - 1 - idx) * scale
+        let fx: f64 = base + (idx as f64) * dxs
+        let fy: f64 = y + h - hdClampF((v - lo) / (hi - lo), 0.0, 1.0) * h
+        if not first {
+            hdLine(d, px, py, fx, fy, lw, HD_CAP_BUTT)
+        }
+        px = fx
+        py = fy
+        first = false
+        i = i + 2
+    }
+    if fill {
+        # a soft area under the line, drawn as vertical strips
+        hdColor(d, hudRole(s, role), 0.16)
+        let mut j: i32 = n - 1
+        let mut fx0: f64 = 0.0
+        let mut fy0: f64 = 0.0
+        let mut have: bool = false
+        while j >= 0 {
+            let v: f64 = hudHistAt(s, ch, j) * scale
+            let fx: f64 = base + ((n - 1 - j) as f64) * dxs
+            let fy: f64 = y + h - hdClampF((v - lo) / (hi - lo), 0.0, 1.0) * h
+            if have {
+                let q: array<f64, 8> = [fx0, fy0, fx, fy, fx, y + h, fx0, y + h]
+                let qp: ptr<f64> = q
+                hdPoly(d, qp, 4)
+            }
+            fx0 = fx
+            fy0 = fy
+            have = true
+            j = j - 3
+        }
+    }
+}
+
+function hudGraphFrame(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, x: f64, y: f64, w: f64, h: f64, title: string, valueText: string) -> void {
+    hudPanel(d, s, c, x, y, w, h, 8.0)
+    # one second grid lines
+    hudCol(d, s, HC_GRID, 1.0)
+    let px: f64 = x + 104.0
+    let pw: f64 = w - 104.0 - 10.0
+    for i in 0 to 11 step 1 {
+        let gx: f64 = px + pw * (i as f64) / 10.0
+        hdRect(d, gx - 0.25, y + 6.0, 0.5, h - 12.0)
+    }
+    hudCaption(d, s, x + 12.0, y + 20.0, title, 10.0, HD_LEFT | HD_BASE)
+    hudCol(d, s, HC_TEXT, 1.0)
+    hdText(d, x + 12.0, y + 42.0, valueText, 16.0, HD_FACE_BOLD, HD_LEFT | HD_BASE)
+}
+
+# Scrolling time series of the last 10 seconds: speed, throttle, brake, steering and the four tire
+# loads, one row each.
+export function hudGraphs(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64, h: f64) -> void {
+    let gap: f64 = 8.0
+    let rh: f64 = (h - 4.0 * gap) / 5.0
+    let px: f64 = x + 104.0
+    let pw: f64 = w - 104.0 - 10.0
+    let unit: string = hudSpeedUnit(s, c)
+    # speed, on a scale that fits the largest speed of the last 10 seconds
+    let mut smax: f64 = 60.0
+    for k in 0 to s.hCount step 1 {
+        let v: f64 = hudSpeedOut(c, hudHistAt(s, HUD_CH_SPEED, k))
+        if v > smax / 1.15 {
+            smax = v * 1.15
+        }
+    }
+    smax = (floor(smax / 20.0) + 1.0) * 20.0
+    let mut txt: string = "--"
+    if hudHave(t.speed_ms) {
+        txt = hdJoin(hdNum(hudSpeedOut(c, t.speed_ms), 0), hdJoin(" ", unit))
+    }
+    hudGraphFrame(d, s, c, x, y, w, rh, hudLabel(s, HL_SPEED), txt)
+    hudPlot(d, s, HUD_CH_SPEED, px, y + 8.0, pw, rh - 16.0, 0.0, smax, hudSpeedOut(c, 1.0), HC_ACCENT, true, 1.8)
+    # throttle
+    txt = "--"
+    if hudHave(t.throttle) {
+        txt = hdJoin(hdNum(t.throttle * 100.0, 0), " %")
+    }
+    hudGraphFrame(d, s, c, x, y + (rh + gap), w, rh, hudLabel(s, HL_THROTTLE), txt)
+    hudPlot(d, s, HUD_CH_THROTTLE, px, y + (rh + gap) + 8.0, pw, rh - 16.0, 0.0, 1.0, 1.0, HC_THR, true, 1.8)
+    # brake
+    txt = "--"
+    if hudHave(t.brake) {
+        txt = hdJoin(hdNum(t.brake * 100.0, 0), " %")
+    }
+    hudGraphFrame(d, s, c, x, y + 2.0 * (rh + gap), w, rh, hudLabel(s, HL_BRAKE), txt)
+    hudPlot(d, s, HUD_CH_BRAKE, px, y + 2.0 * (rh + gap) + 8.0, pw, rh - 16.0, 0.0, 1.0, 1.0, HC_BRK, true, 1.8)
+    # steering, normalised to the lock
+    txt = "--"
+    if hudHave(t.steer_wheel_rad) {
+        txt = hdJoin(hdNum(t.steer_wheel_rad * 57.29577951308232, 0), "~")
+    }
+    hudGraphFrame(d, s, c, x, y + 3.0 * (rh + gap), w, rh, hudLabel(s, HL_STEER), txt)
+    hudCol(d, s, HC_DIM, 0.6)
+    hdRect(d, px, y + 3.0 * (rh + gap) + rh * 0.5 - 0.25, pw, 0.5)
+    hudPlot(d, s, HUD_CH_STEER, px, y + 3.0 * (rh + gap) + 8.0, pw, rh - 16.0, -1.0, 1.0, 1.0, HC_INFO, false, 1.8)
+    # tire loads
+    let ly: f64 = y + 4.0 * (rh + gap)
+    txt = "--"
+    if hudHave(t.fz_fl_n) {
+        txt = hdJoin(hdNum((t.fz_fl_n + t.fz_fr_n + t.fz_rl_n + t.fz_rr_n) / 1000.0, 1), " kN")
+    }
+    hudGraphFrame(d, s, c, x, ly, w, rh, hudLabel(s, HL_LOAD), txt)
+    let roles: array<i32, 4> = [HC_ACCENT, HC_GOOD, HC_WARN, HC_BAD]
+    for i in 0 to 4 step 1 {
+        hudPlot(d, s, HUD_CH_FZ0 + i, px, ly + 8.0, pw, rh - 16.0, 0.0, s.fzMax * 1.1, 1.0, roles[i], false, 1.4)
+    }
+}
+
+# ---- debug ---------------------------------------------------------------------------------------
+
+function hudDebugRow(d: ptr<HudDisplay>, s: ptr<HudState>, x: f64, y: f64, w: f64, label: string, value: string) -> void {
+    hudCaption(d, s, x, y, label, 11.0, HD_LEFT | HD_BASE)
+    hudCol(d, s, HC_TEXT, 1.0)
+    hdText(d, x + w, y, value, 13.0, HD_FACE_BOLD, HD_RIGHT | HD_BASE)
+}
+
+# Frame time, physics step time, HUD time, resolution and draw distance with a frame time graph.
+export function hudDebug(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, x: f64, y: f64, w: f64) -> void {
+    let h: f64 = 214.0
+    hudPanel(d, s, c, x, y, w, h, 10.0)
+    let ix: f64 = x + 14.0
+    let iw: f64 = w - 28.0
+    let mut frame: string = "--"
+    if hudHave(t.frame_ms) and t.frame_ms > 0.0 {
+        frame = hdJoin(hdNum(t.frame_ms, 1), hdJoin(" ms  ", hdJoin(hdNum(1000.0 / t.frame_ms, 0), " fps")))
+    }
+    hudDebugRow(d, s, ix, y + 26.0, iw, hudLabel(s, HL_FRAME), frame)
+    let mut phys: string = "--"
+    if hudHave(t.physics_ms) {
+        phys = hdJoin(hdNum(t.physics_ms, 2), " ms")
+    }
+    hudDebugRow(d, s, ix, y + 48.0, iw, hudLabel(s, HL_PHYSICS), phys)
+    hudDebugRow(d, s, ix, y + 70.0, iw, hudLabel(s, HL_HUD), hdJoin(hdNum(s.hudMsSmooth, 2), " ms"))
+    let res: string = hdJoin(hdNum(d.w as f64, 0), hdJoin(" x ", hdJoin(hdNum(d.h as f64, 0), hdJoin("  @", hdJoin(hdNum(d.scale, 0), "x")))))
+    hudDebugRow(d, s, ix, y + 92.0, iw, hudLabel(s, HL_RESOLUTION), res)
+    let mut dist: string = "--"
+    if hudHave(t.draw_distance_m) {
+        dist = hdJoin(hdNum(t.draw_distance_m, 0), " m")
+    }
+    hudDebugRow(d, s, ix, y + 114.0, iw, hudLabel(s, HL_DRAW_DIST), dist)
+    # frame time graph with guide lines at 60 and 30 fps
+    let gx: f64 = ix
+    let gy: f64 = y + 128.0
+    let gw: f64 = iw
+    let gh: f64 = 72.0
+    hudCol(d, s, HC_GRID, 1.0)
+    hdRRect(d, gx, gy, gw, gh, 4.0, 0.0)
+    let top: f64 = 50.0
+    hudCol(d, s, HC_DIM, 0.5)
+    hdRect(d, gx, gy + gh - gh * 16.7 / top, gw, 0.6)
+    hdRect(d, gx, gy + gh - gh * 33.3 / top, gw, 0.6)
+    hudCaption(d, s, gx + gw - 3.0, gy + gh - gh * 16.7 / top - 3.0, "60", 8.0, HD_RIGHT | HD_BASE)
+    hudCaption(d, s, gx + gw - 3.0, gy + gh - gh * 33.3 / top - 3.0, "30", 8.0, HD_RIGHT | HD_BASE)
+    let dxs: f64 = gw / ((HUD_FT_N - 1) as f64)
+    let mut px: f64 = 0.0
+    let mut py: f64 = 0.0
+    hudCol(d, s, HC_ACCENT, 1.0)
+    for i in 0 to HUD_FT_N step 1 {
+        let idx: i32 = (s.ftHead + i) % HUD_FT_N
+        let v: f64 = s.ftHist[idx]
+        let fx: f64 = gx + (i as f64) * dxs
+        let fy: f64 = gy + gh - hdClampF(v / top, 0.0, 1.0) * gh
+        if i > 0 {
+            hdLine(d, px, py, fx, fy, 1.4, HD_CAP_BUTT)
+        }
+        px = fx
+        py = fy
+    }
+}

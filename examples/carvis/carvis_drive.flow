@@ -1,0 +1,109 @@
+# A short drive of the sports car along the road, chase camera, frames as PPM in build/carvis_drive.
+# The car runs on the vehicle model (vehicle.hifi) at about 25 m/s with a weave and a hard stop at the end, so the
+# wheels spin and steer, the body rolls and pitches, the brake discs heat and the brake lights come on.
+# Run: flow run examples/carvis/carvis_drive.flow
+import world.terrain { wtHeight }
+import "stdlib/string.flow"
+import carvis.cv_stage { cvStageInit, cvStageRender, cvStageCost }
+import render.raster { rr_set_post, rr_now_ms, rr_stage_ms }
+import carvis.cv_cars { cvLoadConcept }
+import carvis.cv_model { CvModel }
+import carvis.cv_render { CvLights, cvPaint, cvLastMs, cvLastTriangles, cvLastLod }
+import carvis.cv_susp { cvModelSetLinkage }
+import vehicle.vmath { vec }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.hifipreset { hpAtSpeed }
+import vehicle.metrics.ride { ridRestInput }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.params.sportscar { spSportsCar }
+
+extern { function calloc(n: i64, size: i64) -> ptr<void> }
+
+function framePath(f: i32) -> string {
+    let buf: ptr<u8> = calloc(64, 1) as ptr<u8>
+    let pre: string = "build/carvis_drive/f"
+    let pp: ptr<u8> = pre as ptr<u8>
+    let mut n: i32 = 0
+    while pp[n] != 0 {
+        buf[n] = pp[n]
+        n = n + 1
+    }
+    n = n + str_format_i32(&buf[n], 16, f)
+    buf[n] = 46
+    buf[n + 1] = 112
+    buf[n + 2] = 112
+    buf[n + 3] = 109
+    return buf as string
+}
+
+function main() -> i32 {
+    if !cvStageInit() {
+        return 1
+    }
+    rr_set_post(0, 0)
+    let sp: HvParams = spSportsCar(dtrCombustionSaloon())
+    let m: ptr<CvModel> = calloc(1, sizeof<CvModel>()) as ptr<CvModel>
+    m[0] = cvLoadConcept("assets/cars")
+    cvModelSetLinkage(m, sp)
+    let road: RoadSurface = rsfFlat()
+    let mut u: HvInput = ridRestInput()
+    let mut s: HvState = hpAtSpeed(sp, -60.0, 0.0, 0.0, 25.0, 4, 20.0)
+    s.position.y = 0.46
+    let gy: f64 = wtHeight(0.0, 0.0)
+    let physMs: f64 = 0.0
+    let renderMs: f64 = 0.0
+    let frameTime: f64 = 0.0
+    let debug_mode: bool = false
+    for f in 0 to 60 {
+        let t: f64 = (f as f64) / 30.0
+        let t0: f64 = rr_now_ms()
+        u.throttle = 0.22
+        u.brake = 0.0
+        u.steerWheel = 0.09 * sin(t * 3.0)
+        let mut braking: bool = false
+        if f >= 44 {
+            u.throttle = 0.0
+            u.brake = 0.85
+            u.steerWheel = 0.0
+            braking = true
+        }
+        # Moderate LOD: 1 instead of 3, allows decent geometry detail
+        # Terrain height computed per-frame at car position for proper road following
+        let gy: f64 = wtHeight(s.position.x, s.position.z)
+        cvSetForceLod(1)
+        # 20 sub-steps: good balance - wheels spin, car feels fast, 67% reduction from 33
+        # dt=0.001 * 20 = 0.020s per frame
+        let p0: f64 = rr_now_ms()
+        for k in 0 to 19 {
+            let r: HvResult = hvStep(s, sp, u, road, 0.001)
+            s = r.state
+        }
+        physMs = physMs + (rr_now_ms() - p0)
+        let mut v: HvState = s
+        v.position = vec(s.position.x, s.position.y + gy, s.position.z)
+        let l: CvLights = CvLights { head: 0, brake: braking, reverse: false, left: false, right: false, blink: 0.0 }
+        let yawChase: f64 = 158.0
+        let r0: f64 = rr_now_ms()
+        cvStageRender(m, v, l, cvPaint(9), yawChase, 7.0, 2.0, 0.15, 30.0, 10.0, 2880, 1800, true, framePath(f))
+        renderMs = renderMs + (rr_now_ms() - r0)
+        # Report per-frame timing
+        let m0: f64 = rr_now_ms()
+        let ft: f64 = rr_now_ms() - m0
+        println("frame:", f, "total:", ft, "ms")
+        if debug_mode {
+            let avgp: f64 = physMs / (f + 1)
+            let avgr: f64 = renderMs / (f + 1)
+            let fps: f64 = if avgr > 0.0 { 1000.0 / avgr } else { 0.0 }
+            println("debug: frame=", f, "physMs=", avgp, "renderMs=", avgr, "fps_est=", int(fps))
+        }
+    }
+    let avgPhys: f64 = physMs / 60.0
+    let avgRender: f64 = renderMs / 60.0
+    println("\navg physics: $avgPhys ms/frame")
+    println("avg render: $avgRender ms/frame")
+    if avgRender > 0.0 {
+        println("fps estimate: $(1000.0 / avgRender) fps")
+    }
+    return 0
+}

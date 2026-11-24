@@ -1,0 +1,277 @@
+# @module viz.gears
+# Gearbox geometry and torque flow for the powertrain drawing. No drawing happens here.
+#
+# The six-speed box of vehicle.drivetrain is drawn as a three-shaft box. The input shaft drives the
+# countershaft through a constant-mesh pair (zIn on the input shaft, zCin on the countershaft). Each
+# forward gear k is a pair with zc[k] teeth on the countershaft and zo[k] teeth on the output shaft.
+# All pairs use one module, so every pair has the same centre distance and
+#     zIn + zCin = zc[k] + zo[k] = sumTeeth.
+# The ratio of gear k is  ratioIn * zo[k] / zc[k]  with ratioIn = zCin / zIn. Reverse is a pair
+# (zc, zo) joined by an idler of zIdler teeth. The idler cancels in the ratio and flips the
+# direction. The tooth counts are found by a search over the tooth sum and the constant-mesh pair
+# that minimises the largest relative error against the ratios of the drivetrain model. The error is
+# kept in maxErr and the tests hold it under VIZ_TOOTH_TOL.
+#
+# Final drive: a pinion and a ring gear with integer teeth. The electric drive has one reduction pair
+# (zIn on the motor, zCin on the carrier) and no gearbox. Names carry a viz prefix.
+
+import vehicle.drivetrain { DtrParams }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const VIZ_TOOTH_TOL: f64 = 0.015
+
+export struct VizBox {
+    kind: i32,
+    n: i32,
+    ratio: ptr<f64>,
+    zc: ptr<i32>,
+    zo: ptr<i32>,
+    err: ptr<f64>,
+    zIn: i32,
+    zCin: i32,
+    ratioIn: f64,
+    sumTeeth: i32,
+    zIdler: i32,
+    fd: f64,
+    zPinion: i32,
+    zRing: i32,
+    fdErr: f64,
+    eta: f64,
+    maxErr: f64
+}
+
+function vizAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function vizRound(x: f64) -> i32 {
+    return floor(x + 0.5) as i32
+}
+
+# Best integer pair (a, b) with a in [lo, hi] and b / a closest to target, returned as a * 1000 + b.
+function vizBestRatio(target: f64, lo: i32, hi: i32, bmax: i32) -> i32 {
+    let mut best: f64 = 1.0e9
+    let mut pa: i32 = lo
+    let mut pb: i32 = vizRound(target * (lo as f64))
+    for a in lo to hi + 1 step 1 {
+        let b: i32 = vizRound(target * (a as f64))
+        if b > bmax or b < lo {
+            continue
+        }
+        let e: f64 = vizAbs((b as f64) / (a as f64) / target - 1.0)
+        if e < best - 1.0e-12 {
+            best = e
+            pa = a
+            pb = b
+        }
+    }
+    return pa * 1000 + pb
+}
+
+# The box for a drivetrain parameter set. Forward ratios are gearRatios[0 .. gearCount - 1] and the
+# reverse ratio is gearRatios[gearCount], as in vehicle.drivetrain.
+export function vizBoxNew(p: DtrParams) -> VizBox {
+    let n: i32 = p.gearCount
+    let ratio: ptr<f64> = calloc(8, 8) as ptr<f64>
+    let zc: ptr<i32> = calloc(8, 4) as ptr<i32>
+    let zo: ptr<i32> = calloc(8, 4) as ptr<i32>
+    let err: ptr<f64> = calloc(8, 8) as ptr<f64>
+    let mut box: VizBox = VizBox {
+        kind: p.kind, n: n, ratio: ratio, zc: zc, zo: zo, err: err, zIn: 0, zCin: 0, ratioIn: 1.0, sumTeeth: 0,
+        zIdler: 14, fd: p.finalDrive, zPinion: 0, zRing: 0, fdErr: 0.0, eta: p.gearEfficiency, maxErr: 0.0
+    }
+    if p.kind == 1 {
+        # one reduction pair from the motor to the differential carrier
+        let r: i32 = vizBestRatio(p.finalDrive, 12, 24, 160)
+        box.n = 1
+        box.zIn = r / 1000
+        box.zCin = r % 1000
+        box.ratioIn = (box.zCin as f64) / (box.zIn as f64)
+        box.ratio[0] = p.finalDrive
+        box.fdErr = vizAbs(box.ratioIn / p.finalDrive - 1.0)
+        box.maxErr = box.fdErr
+        box.fd = 1.0
+        return box
+    }
+    for k in 0 to n + 1 step 1 {
+        ratio[k] = p.gearRatios[k]
+    }
+    let mut bestScore: f64 = 1.0e9
+    let mut bestS: i32 = 56
+    let mut bestZin: i32 = 28
+    for s in 48 to 81 step 1 {
+        for zin in 16 to s - 15 step 1 {
+            let zcin: i32 = s - zin
+            let ri: f64 = (zcin as f64) / (zin as f64)
+            if ri < 0.8 or ri > 1.5 {
+                continue
+            }
+            let mut worst: f64 = 0.0
+            for k in 0 to n step 1 {
+                let q: f64 = ratio[k] / ri
+                let mut c: i32 = vizRound((s as f64) / (1.0 + q))
+                if c < 12 {
+                    c = 12
+                }
+                if c > s - 12 {
+                    c = s - 12
+                }
+                let e: f64 = vizAbs(ri * ((s - c) as f64) / (c as f64) / ratio[k] - 1.0)
+                if e > worst {
+                    worst = e
+                }
+            }
+            let score: f64 = worst + 0.0001 * (s as f64)
+            if score < bestScore {
+                bestScore = score
+                bestS = s
+                bestZin = zin
+            }
+        }
+    }
+    box.sumTeeth = bestS
+    box.zIn = bestZin
+    box.zCin = bestS - bestZin
+    box.ratioIn = (box.zCin as f64) / (box.zIn as f64)
+    let mut worst: f64 = 0.0
+    for k in 0 to n step 1 {
+        let q: f64 = ratio[k] / box.ratioIn
+        let mut c: i32 = vizRound((bestS as f64) / (1.0 + q))
+        if c < 12 {
+            c = 12
+        }
+        if c > bestS - 12 {
+            c = bestS - 12
+        }
+        zc[k] = c
+        zo[k] = bestS - c
+        err[k] = box.ratioIn * (zo[k] as f64) / (c as f64) / ratio[k] - 1.0
+        if vizAbs(err[k]) > worst {
+            worst = vizAbs(err[k])
+        }
+    }
+    # reverse: the pair is free of the centre distance because the idler sits off the line of centres
+    let rr: f64 = ratio[n] / box.ratioIn
+    let r: i32 = vizBestRatio(rr, 12, 20, 60)
+    zc[n] = r / 1000
+    zo[n] = r % 1000
+    err[n] = box.ratioIn * (zo[n] as f64) / (zc[n] as f64) / ratio[n] - 1.0
+    if vizAbs(err[n]) > worst {
+        worst = vizAbs(err[n])
+    }
+    box.maxErr = worst
+    let f: i32 = vizBestRatio(p.finalDrive, 9, 17, 80)
+    box.zPinion = f / 1000
+    box.zRing = f % 1000
+    box.fdErr = vizAbs((box.zRing as f64) / (box.zPinion as f64) / p.finalDrive - 1.0)
+    return box
+}
+
+# Ratio of the box alone (without the final drive) from the tooth counts. Gear 0 gives 0.
+export function vizBoxRatioFromTeeth(b: VizBox, gear: i32) -> f64 {
+    if gear < 1 {
+        return 0.0
+    }
+    if b.kind == 1 {
+        return (b.zCin as f64) / (b.zIn as f64)
+    }
+    let k: i32 = gear - 1
+    return b.ratioIn * (b.zo[k] as f64) / (b.zc[k] as f64)
+}
+
+# Ratio of the box alone from the drivetrain model.
+export function vizBoxRatio(b: VizBox, gear: i32) -> f64 {
+    if gear < 1 {
+        return 0.0
+    }
+    if b.kind == 1 {
+        return b.ratio[0]
+    }
+    return b.ratio[gear - 1]
+}
+
+# Direction of the output shaft against the input shaft for a gear: 1 forward, -1 reverse.
+export function vizGearSign(b: VizBox, gear: i32) -> f64 {
+    if b.kind == 0 and gear == b.n + 1 {
+        return -1.0
+    }
+    return 1.0
+}
+
+# ---- Shaft speeds and torque flow --------------------------------------------------------------------
+
+# Speeds of the shafts in rad/s with the signs of rotation. In the gearbox the input shaft turns with
+# the engine side of the clutch minus the clutch slip. The output shaft turns with the propeller shaft,
+# which is the mean wheel speed times the final drive. With a gear in, the input shaft follows the
+# output shaft through the ratio. Out of gear, the input shaft keeps its own speed and the free gears
+# turn at the speed the countershaft gives them.
+export struct VizSpeeds {
+    wIn: f64,
+    wCtr: f64,
+    wOut: f64
+}
+
+# wEngine: flywheel speed. slip: clutch slip (flywheel minus input shaft). wProp: propeller shaft
+# speed (signed). gear: engaged gear or 0.
+export function vizShaftSpeeds(b: VizBox, gear: i32, wEngine: f64, slip: f64, wProp: f64) -> VizSpeeds {
+    let mut wIn: f64 = wEngine - slip
+    if gear >= 1 and b.kind == 0 {
+        wIn = vizGearSign(b, gear) * vizBoxRatio(b, gear) * wProp
+    }
+    if b.kind == 1 {
+        wIn = wEngine
+    }
+    return VizSpeeds { wIn: wIn, wCtr: -wIn / b.ratioIn, wOut: wProp }
+}
+
+# Speed of the output-side gear k (1 based, reverse is n + 1) that turns freely on the output shaft:
+# the countershaft speed times zc / zo, with the reversal of a mesh. The reverse gear takes the
+# direction of the idler path.
+export function vizFreeGearSpeed(b: VizBox, gear: i32, wCtr: f64) -> f64 {
+    let k: i32 = gear - 1
+    let r: f64 = (b.zc[k] as f64) / (b.zo[k] as f64)
+    if gear == b.n + 1 {
+        return -wCtr * r * -1.0
+    }
+    return -wCtr * r
+}
+
+export struct VizFlow {
+    tIn: f64,
+    tCtr: f64,
+    tOut: f64,
+    pIn: f64,
+    pOut: f64,
+    pLoss: f64,
+    eff: f64
+}
+
+# Torque through the box for an input torque tIn at the input speed wIn. It uses the ratio of the
+# drivetrain model, not the ratio the tooth counts give, so the numbers shown are the model's. The model loses the fraction
+# 1 - eta in the box in one lump (DtrParams.gearEfficiency, with 1 / eta for power flowing backwards).
+# The lump is split evenly over the two meshes, so each mesh has the square root of the factor.
+# Power in and out are tIn wIn and tOut wOut, and tOut = e * ratio * tIn, so pOut = e * pIn.
+export function vizTorqueFlow(b: VizBox, gear: i32, tIn: f64, wIn: f64) -> VizFlow {
+    if gear < 1 {
+        return VizFlow { tIn: tIn, tCtr: 0.0, tOut: 0.0, pIn: tIn * wIn, pOut: 0.0, pLoss: 0.0, eff: 0.0 }
+    }
+    let mut e: f64 = b.eta
+    if tIn * wIn < 0.0 {
+        e = 1.0 / b.eta
+    }
+    let em: f64 = sqrt(e)
+    let r: f64 = vizBoxRatio(b, gear)
+    let sgn: f64 = vizGearSign(b, gear)
+    let tCtr: f64 = tIn * b.ratioIn * em
+    let tOut: f64 = sgn * tCtr * (r / b.ratioIn) * em
+    let wOut: f64 = sgn * wIn / r
+    let pIn: f64 = tIn * wIn
+    let pOut: f64 = tOut * wOut
+    return VizFlow { tIn: tIn, tCtr: tCtr, tOut: tOut, pIn: pIn, pOut: pOut, pLoss: pIn - pOut, eff: e }
+}

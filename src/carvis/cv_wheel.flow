@@ -1,0 +1,170 @@
+# @module carvis.cv_wheel
+# The wheel assembly in its own frame: origin at the hub centre, the axle along +z with the outer face at
+# +z, x forward and y up when the wheel is unsteered. The right wheel uses it as it is. The left wheel turns
+# it half a turn about y.
+#
+# Parts and materials: CV_TYRE (a lathe with a lighter sidewall and a flat tread), CV_RIM (the barrel and
+# ten spokes in five pairs), CV_HUB (the hub cap), CV_DISC (brake disc and its hat), CV_CALIPER (a sector
+# block that does not spin) and CV_BLUR (a flat annulus over the rim, drawn only when the wheel turns
+# fast). The first vertex parameter is 1 for parts that spin with the wheel and 0 for the caliper.
+
+import carvis.cv_util { cvAllocF }
+import carvis.cv_mesh { CvMesh, cvMeshNew, cvMeshVert, CV_TYRE, CV_RIM, CV_HUB, CV_DISC, CV_CALIPER, CV_BLUR, CV_WHEEL_MARK }
+import carvis.cv_prim { cvPrimLathe, cvPrimDisc, cvPrimHex, cvPrimSector, cvPrimTri }
+import carvis.cv_spec { CvSpec }
+
+# Number of segments round the tyre for a level of detail.
+export function cvWheelSegs(lod: i32) -> i32 {
+    if lod == 0 {
+        return 56
+    }
+    if lod == 1 {
+        return 32
+    }
+    return 18
+}
+
+function cvPt(p: ptr<f64>, i: i32, r: f64, z: f64) -> void {
+    p[i * 2] = r
+    p[i * 2 + 1] = z
+}
+
+export function cvBuildWheel(s: CvSpec, lod: i32) -> ptr<CvMesh> {
+    let m: ptr<CvMesh> = cvMeshNew(9000, 9000)
+    let segs: i32 = cvWheelSegs(lod)
+    let big: f64 = s.tyreR
+    let rim: f64 = s.rimR
+    let hw: f64 = 0.5 * s.tyreW
+    let p: ptr<f64> = cvAllocF(64)
+    # tyre
+    cvPt(p, 0, rim + 0.004, -(hw - 0.015))
+    cvPt(p, 1, rim + 0.030, -hw + 0.001)
+    cvPt(p, 2, rim + 0.075, -hw)
+    cvPt(p, 3, big - 0.045, -hw + 0.006)
+    cvPt(p, 4, big - 0.012, -(hw - 0.015))
+    cvPt(p, 5, big - 0.0015, -0.062)
+    cvPt(p, 6, big + 0.001, -0.030)
+    cvPt(p, 7, big + 0.002, 0.0)
+    cvPt(p, 8, big + 0.001, 0.030)
+    cvPt(p, 9, big - 0.0015, 0.062)
+    cvPt(p, 10, big - 0.012, hw - 0.015)
+    cvPt(p, 11, big - 0.045, hw - 0.006)
+    cvPt(p, 12, rim + 0.075, hw)
+    cvPt(p, 13, rim + 0.030, hw - 0.001)
+    cvPt(p, 14, rim + 0.004, hw - 0.015)
+    cvPrimLathe(m, p, 15, segs, CV_TYRE, 1.0, 0.0)
+    # rim barrel and lip
+    cvPt(p, 0, rim + 0.003, 0.101)
+    cvPt(p, 1, rim + 0.004, 0.090)
+    cvPt(p, 2, rim + 0.004, -0.088)
+    cvPt(p, 3, rim - 0.030, -0.088)
+    cvPt(p, 4, rim - 0.030, 0.050)
+    cvPt(p, 5, rim - 0.016, 0.085)
+    cvPt(p, 6, rim - 0.012, 0.100)
+    cvPrimLathe(m, p, 7, segs, CV_RIM, 1.0, 0.0)
+    # hub cap
+    cvPt(p, 0, 0.0, 0.094)
+    cvPt(p, 1, 0.028, 0.091)
+    cvPt(p, 2, 0.046, 0.082)
+    cvPt(p, 3, 0.050, 0.060)
+    cvPt(p, 4, 0.050, 0.038)
+    cvPt(p, 5, 0.0, 0.038)
+    cvPrimLathe(m, p, 6, segs, CV_HUB, 1.0, 0.0)
+    # brake disc ring and hat
+    cvPt(p, 0, 0.090, 0.032)
+    cvPt(p, 1, 0.150, 0.032)
+    cvPt(p, 2, 0.150, 0.048)
+    cvPt(p, 3, 0.090, 0.048)
+    cvPrimLathe(m, p, 4, segs, CV_DISC, 1.0, 0.0)
+    cvPt(p, 0, 0.040, 0.062)
+    cvPt(p, 1, 0.092, 0.062)
+    cvPt(p, 2, 0.092, 0.040)
+    cvPt(p, 3, 0.040, 0.040)
+    cvPrimLathe(m, p, 4, segs, CV_DISC, 1.0, 0.0)
+    # ten spokes in five pairs
+    let corners: ptr<f64> = cvAllocF(24)
+    let r0: f64 = 0.036
+    let r1: f64 = rim - 0.018
+    for k in 0 to 10 {
+        let pair: i32 = k / 2
+        let side: f64 = ((k % 2) as f64) * 2.0 - 1.0
+        let th: f64 = 6.283185307179586 * (pair as f64) / 5.0 + side * 0.105 + 0.31
+        let a0: f64 = 0.055
+        let a1: f64 = 0.042
+        for e in 0 to 2 {
+            let z: f64 = 0.058
+            if e == 1 {
+                z = 0.082
+            }
+            let q: i32 = e * 4
+            cvCorner(corners, q, r0, th - a0 * 0.5 - side * 0.0, z)
+            cvCorner(corners, q + 1, r0, th + a0 * 0.5, z)
+            cvCorner(corners, q + 2, r1, th + a1 * 0.5 + side * 0.07, z)
+            cvCorner(corners, q + 3, r1, th - a1 * 0.5 + side * 0.07, z)
+        }
+        cvPrimHex(m, corners, CV_RIM, 1.0, 0.0)
+    }
+    # caliper
+    cvPrimSector(m, 0.100, 0.156, 0.026, 0.066, 0.45, 1.25, 6, CV_CALIPER)
+    # blur disc over the rim face
+    cvPrimDisc(m, 0.030, rim + 0.002, 0.1015, segs, CV_BLUR, 1.0)
+    # A small gold balance mark makes physical wheel rotation visible at driving distance.
+    let markR0: f64 = rim - 0.035
+    let markR1: f64 = rim - 0.010
+    let markA0: f64 = 0.22
+    let markA1: f64 = 0.30
+    let v0: i32 = m.nv
+    cvMeshVert(m, markR0 * cos(markA0), markR0 * sin(markA0), 0.104, 1.0, 0.0)
+    cvMeshVert(m, markR1 * cos(markA0), markR1 * sin(markA0), 0.104, 1.0, 0.0)
+    cvMeshVert(m, markR1 * cos(markA1), markR1 * sin(markA1), 0.104, 1.0, 0.0)
+    cvMeshVert(m, markR0 * cos(markA1), markR0 * sin(markA1), 0.104, 1.0, 0.0)
+    cvPrimTri(m, v0, v0 + 1, v0 + 2, CV_WHEEL_MARK)
+    cvPrimTri(m, v0, v0 + 2, v0 + 3, CV_WHEEL_MARK)
+    # Tread marks stay visible from the rear chase camera as the sidewall rolls out of view.
+    cvTreadMark(m, big + 0.004, hw, 0.85)
+    cvTreadMark(m, big + 0.004, hw, 3.99)
+    # A unique sidewall stripe stays visible from oblique chase views at speed. The annular blur
+    # covers the hub face, so this mark keeps a clear rotation reference on the tyre itself.
+    cvSideMark(m, rim + 0.075, big - 0.045, 0.48, hw, 1.0)
+    cvSideMark(m, rim + 0.075, big - 0.045, 2.36, hw, -1.0)
+    return m
+}
+
+function cvTreadMark(m: ptr<CvMesh>, radius: f64, halfWidth: f64, centre: f64) -> void {
+    let a0: f64 = centre - 0.07
+    let a1: f64 = centre + 0.07
+    let z0: f64 = -halfWidth * 0.72
+    let z1: f64 = halfWidth * 0.72
+    let v: i32 = m.nv
+    cvMeshVert(m, radius * cos(a0), radius * sin(a0), z0, 1.0, 0.0)
+    cvMeshVert(m, radius * cos(a1), radius * sin(a1), z0, 1.0, 0.0)
+    cvMeshVert(m, radius * cos(a1), radius * sin(a1), z1, 1.0, 0.0)
+    cvMeshVert(m, radius * cos(a0), radius * sin(a0), z1, 1.0, 0.0)
+    cvPrimTri(m, v, v + 1, v + 2, CV_WHEEL_MARK)
+    cvPrimTri(m, v, v + 2, v + 3, CV_WHEEL_MARK)
+}
+
+function cvSideMark(m: ptr<CvMesh>, inner: f64, outer: f64, angle: f64, halfWidth: f64, side: f64) -> void {
+    let a0: f64 = angle - 0.075
+    let a1: f64 = angle + 0.075
+    let zOuter: f64 = halfWidth - 0.006
+    let zInner: f64 = halfWidth - 0.001
+    let v: i32 = m.nv
+    cvMeshVert(m, inner * cos(a0), inner * sin(a0), side * zInner, 1.0, 0.0)
+    cvMeshVert(m, outer * cos(a0), outer * sin(a0), side * zOuter, 1.0, 0.0)
+    cvMeshVert(m, outer * cos(a1), outer * sin(a1), side * zOuter, 1.0, 0.0)
+    cvMeshVert(m, inner * cos(a1), inner * sin(a1), side * zInner, 1.0, 0.0)
+    if side > 0.0 {
+        cvPrimTri(m, v, v + 1, v + 2, CV_WHEEL_MARK)
+        cvPrimTri(m, v, v + 2, v + 3, CV_WHEEL_MARK)
+    } else {
+        cvPrimTri(m, v, v + 2, v + 1, CV_WHEEL_MARK)
+        cvPrimTri(m, v, v + 3, v + 2, CV_WHEEL_MARK)
+    }
+}
+
+function cvCorner(c: ptr<f64>, i: i32, r: f64, th: f64, z: f64) -> void {
+    c[i * 3] = r * cos(th)
+    c[i * 3 + 1] = r * sin(th)
+    c[i * 3 + 2] = z
+}

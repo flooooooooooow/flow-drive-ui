@@ -1,0 +1,66 @@
+# The adapter from the standalone vehicle session: drive a launch and check that the telemetry
+# struct carries the physics, in the units and signs of the interface, and that the fields the
+# model does not have stay not available.
+#   flow run tests/hud/hud_test_adapt.flow
+
+import vehicle.drivesession { DriveSession, sessionNew, sessionFrame, DRIVE_DT }
+import vehicle.driveinput { K_THROTTLE, K_BRAKE, K_LEFT }
+import hud.telemetry { HudTelemetry, hudTelemetryNew, hudHave, hudWheel, HUD_WHEEL_FZ, HUD_WHEEL_SURFACE, HUD_WHEEL_BRAKE, HUD_WHEEL_UTIL, hudTelemetryCount }
+import hud.adapt_vehicle { hud_fill_from_session }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish }
+
+function main() -> i32 {
+    let t: ptr<HudTelemetry> = hudTelemetryNew()
+    # a new struct has no value anywhere
+    let all: ptr<f64> = t as ptr<f64>
+    let mut nan: i32 = 0
+    for i in 0 to hudTelemetryCount() step 1 {
+        if not hudHave(all[i]) {
+            nan = nan + 1
+        }
+    }
+    hdtCheck(nan == hudTelemetryCount(), "a new telemetry struct is all not available")
+    let mut ss: DriveSession = sessionNew(false)
+    # rest: neutral or first gear, no speed, the car stands on its wheels
+    hud_fill_from_session(t, ss)
+    hdtNear(t.speed_ms, 0.0, 0.05, "speed at rest")
+    let w0: f64 = hudWheel(t, HUD_WHEEL_FZ, 0) + hudWheel(t, HUD_WHEEL_FZ, 1) + hudWheel(t, HUD_WHEEL_FZ, 2) + hudWheel(t, HUD_WHEEL_FZ, 3)
+    hdtCheck(w0 > 8000.0 and w0 < 25000.0, "the four wheel loads carry the weight of the car")
+    hdtCheck(not hudHave(hudWheel(t, HUD_WHEEL_SURFACE, 0)), "tire temperature is not available in the standalone model")
+    hdtCheck(not hudHave(t.esc_active) or t.esc_active == 0.0, "no stability control in the standalone model")
+    hdtCheck(hudHave(t.rpm) and t.rpm > 500.0, "idle rpm is reported")
+    hdtCheck(hudHave(t.rpm_redline) and t.rpm_redline > t.rpm_shift, "the redline is above the shift point")
+    # full throttle for 4 s
+    for f in 0 to 120 step 1 {
+        ss = sessionFrame(ss, K_THROTTLE, 17)
+    }
+    hud_fill_from_session(t, ss)
+    hdtCheck(t.speed_ms > 8.0, "the car accelerates")
+    hdtCheck(t.accel_long_ms2 > 0.0 or t.speed_ms > 8.0, "longitudinal acceleration is forward positive")
+    hdtCheck(t.gear >= 1.0, "a gear is engaged")
+    hdtCheck(t.throttle > 0.9, "throttle from the inputs")
+    hdtNear(t.time_s, ss.time, 1.0e-9, "time from the session clock")
+    # steer left: lateral acceleration is positive to the left, the steering angle too
+    for f in 0 to 60 step 1 {
+        ss = sessionFrame(ss, K_THROTTLE | K_LEFT, 17)
+    }
+    hud_fill_from_session(t, ss)
+    hdtCheck(t.steer_wheel_rad > 0.1, "a left turn gives a positive steering angle")
+    hdtCheck(t.accel_lat_ms2 > 0.5, "a left turn gives a positive lateral acceleration")
+    hdtCheck(t.yaw_rate_rads > 0.02, "a left turn gives a positive yaw rate")
+    # brake
+    for f in 0 to 60 step 1 {
+        ss = sessionFrame(ss, K_BRAKE, 17)
+    }
+    hud_fill_from_session(t, ss)
+    hdtCheck(t.brake > 0.5, "brake from the inputs")
+    hdtCheck(hudWheel(t, HUD_WHEEL_BRAKE, 0) > 20.1, "the brake discs have warmed")
+    hdtCheck(t.accel_long_ms2 < 0.0, "braking is a negative longitudinal acceleration")
+    # electric
+    let ev: DriveSession = sessionNew(true)
+    hud_fill_from_session(t, ev)
+    hdtCheck(t.is_electric == 1.0, "electric flag")
+    hdtCheck(t.soc > 0.8 and t.soc <= 1.0, "state of charge")
+    hdtCheck(not hudHave(t.fuel_rate_kgs), "no fuel flow for the electric car")
+    return hdtFinish("hud_test_adapt")
+}

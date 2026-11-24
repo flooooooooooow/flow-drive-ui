@@ -1,0 +1,446 @@
+# @module hud.dials
+# The round instruments: tachometer, speedometer, gear indicator, shift lights and the compact
+# ring used by the small layouts. Each has an analog and a digital form. Needles use the damped
+# values that hud.update keeps in the state. Names carry a hud prefix.
+
+import hud.draw { HudDisplay, hdColor, hdGradient, hdRRect, hdRect, hdRectAA, hdLine, hdArc, hdCircle, hdPoly, hdRing, hdClampF, hdMinF, hdMaxF, hdAbsF, hdRoundI, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdText, hdTextWidth, hdNum, hdNumPad, hdJoin, HD_FACE_REGULAR, HD_FACE_BOLD, HD_LEFT, HD_CENTER, HD_RIGHT, HD_BASE, HD_MID, HD_TOP }
+import hud.state { HudState }
+import hud.config { HudConfig, HUD_SPEED_MPH }
+import hud.telemetry { HudTelemetry, hudHave }
+import hud.theme { hudLabel, HL_RPM, HL_CLUTCH_SLIP, HC_TEXT, HC_DIM, HC_FAINT, HC_ACCENT, HC_NEEDLE, HC_BAD, HC_WARN, HC_GOOD, HC_EDGE, HC_PANEL, HC_SHIFT_A, HC_SHIFT_B, HC_SHIFT_C }
+import hud.ui { hudCol, hudRole, hudLerpRgb, hudDash, hudCaption, hudSpeedOut, hudSpeedUnit, hudPanel, HUD_PI }
+
+const HD_A0: f64 = 2.356194490192345
+const HD_SWEEP: f64 = 4.71238898038469
+
+# The rpm axis maximum: the config override, or the redline rounded up to a whole thousand with
+# room for the redline arc.
+export function hudTachMax(c: ptr<HudConfig>, t: ptr<HudTelemetry>) -> f64 {
+    if c.tach_max_rpm > 0.0 {
+        return c.tach_max_rpm
+    }
+    if hudHave(t.rpm_redline) {
+        # the next whole thousand above the redline, at least 400 rpm of red zone
+        let k: f64 = floor(t.rpm_redline / 1000.0) + 1.0
+        if k * 1000.0 - t.rpm_redline < 400.0 {
+            return (k + 1.0) * 1000.0
+        }
+        return k * 1000.0
+    }
+    return 8000.0
+}
+
+# The speed axis maximum in the display unit.
+export function hudSpeedMax(c: ptr<HudConfig>) -> f64 {
+    if c.speed_max_kmh > 0.0 {
+        return hudSpeedOut(c, c.speed_max_kmh / 3.6)
+    }
+    if c.speed_unit == HUD_SPEED_MPH {
+        return 160.0
+    }
+    return 260.0
+}
+
+# A needle: a long thin triangle from a short tail to the tip, with a hub.
+export function hudNeedle(d: ptr<HudDisplay>, s: ptr<HudState>, cx: f64, cy: f64, angle: f64, tip: f64, tail: f64, width: f64, role: i32) -> void {
+    let ca: f64 = cos(angle)
+    let sa: f64 = sin(angle)
+    let px: f64 = -sa
+    let py: f64 = ca
+    let q: array<f64, 10> = [cx + ca * tip, cy + sa * tip, cx + px * width, cy + py * width, cx - ca * tail + px * width * 0.5, cy - sa * tail + py * width * 0.5, cx - ca * tail - px * width * 0.5, cy - sa * tail - py * width * 0.5, cx - px * width, cy - py * width]
+    let qp: ptr<f64> = q
+    hdColor(d, s.pal[role], 1.0)
+    hdPoly(d, qp, 5)
+}
+
+# Face, bezel, scale arc, ticks and numbers of one dial. Values from vmin to vmax over the sweep.
+# major and minor are the tick steps, labelEvery counts majors between numbers, scaleDiv divides
+# the printed numbers (1000 for rpm). redFrom >= vmax means no red zone.
+function hudDialScale(d: ptr<HudDisplay>, s: ptr<HudState>, cx: f64, cy: f64, r: f64, vmax: f64, major: f64, minor: f64, labelEvery: i32, scaleDiv: f64, redFrom: f64) -> void {
+    let rA: f64 = r * 0.925
+    let aw: f64 = r * 0.04
+    # face
+    hdGradient(d, cx, cy - r, cx, cy + r, 0x1C222B, 0.96, 0x090B0F, 0.96)
+    hdCircle(d, cx, cy, r)
+    hudCol(d, s, HC_EDGE, 1.0)
+    hdArc(d, cx, cy, r - 1.0, 0.0, 6.283185307179586, 2.0, HD_CAP_BUTT)
+    hdColor(d, 0x000000, 0.5)
+    hdArc(d, cx, cy, r * 0.985 - 4.0, 0.0, 6.283185307179586, 1.0, HD_CAP_BUTT)
+    # inactive scale arc
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdArc(d, cx, cy, rA, HD_A0, HD_A0 + HD_SWEEP, aw, HD_CAP_BUTT)
+    # ticks
+    let nMinor: i32 = hdRoundI(vmax / minor)
+    let perMajor: i32 = hdRoundI(major / minor)
+    let tickOuter: f64 = rA - aw * 0.5 - r * 0.035
+    for i in 0 to nMinor + 1 step 1 {
+        let v: f64 = (i as f64) * minor
+        let a: f64 = HD_A0 + HD_SWEEP * v / vmax
+        let isMajor: bool = i % perMajor == 0
+        let red: bool = v >= redFrom - 1.0e-6 and redFrom < vmax
+        let ca: f64 = cos(a)
+        let sa: f64 = sin(a)
+        if isMajor {
+            if red {
+                hudCol(d, s, HC_BAD, 1.0)
+            } else {
+                hudCol(d, s, HC_TEXT, 1.0)
+            }
+            hdLine(d, cx + ca * (tickOuter - r * 0.12), cy + sa * (tickOuter - r * 0.12), cx + ca * tickOuter, cy + sa * tickOuter, r * 0.016, HD_CAP_BUTT)
+        } else {
+            if red {
+                hudCol(d, s, HC_BAD, 0.8)
+            } else {
+                hudCol(d, s, HC_DIM, 0.9)
+            }
+            hdLine(d, cx + ca * (tickOuter - r * 0.06), cy + sa * (tickOuter - r * 0.06), cx + ca * tickOuter, cy + sa * tickOuter, r * 0.009, HD_CAP_BUTT)
+        }
+        if isMajor and (i / perMajor) % labelEvery == 0 {
+            let rl: f64 = tickOuter - r * 0.12 - r * 0.115
+            if red {
+                hudCol(d, s, HC_BAD, 1.0)
+            } else {
+                hudCol(d, s, HC_TEXT, 1.0)
+            }
+            hdText(d, cx + ca * rl, cy + sa * rl, hdNum(v / scaleDiv, 0), r * 0.098, HD_FACE_BOLD, HD_CENTER | HD_MID)
+        }
+    }
+}
+
+# Tachometer. Analog: dial with a red zone that flashes at the redline. Digital: a segmented bar
+# and the rpm number. (cx, cy) is the centre and r the radius of the dial, or half the size of the
+# digital block.
+export function hudTach(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, r: f64) -> void {
+    let vmax: f64 = hudTachMax(c, t)
+    let have: bool = hudHave(t.rpm)
+    let red: f64 = vmax
+    if hudHave(t.rpm_redline) {
+        red = t.rpm_redline
+    }
+    let over: bool = have and hudHave(t.rpm_redline) and s.rpmV >= t.rpm_redline
+    let flashOn: bool = over and c.redline_flash != 0 and sin(s.redlineT * 6.283185307179586 * 5.0) > 0.0
+    let f: f64 = hdClampF(s.rpmV / vmax, 0.0, 1.0)
+    let label: string = hudLabel(s, HL_RPM)
+    if c.tach_digital != 0 {
+        hudTachDigital(d, s, c, t, cx, cy, r, vmax, red, over, flashOn)
+        return
+    }
+    let mut major: f64 = 1000.0
+    let mut minor: f64 = 200.0
+    if vmax > 10000.0 {
+        major = 2000.0
+        minor = 500.0
+    }
+    hudDialScale(d, s, cx, cy, r, vmax, major, minor, 1, 1000.0, red)
+    let rA: f64 = r * 0.925
+    let aw: f64 = r * 0.04
+    # red zone arc over the scale, brighter while flashing
+    if hudHave(t.rpm_redline) and red < vmax {
+        let a0: f64 = HD_A0 + HD_SWEEP * red / vmax
+        if flashOn {
+            hudCol(d, s, HC_BAD, 1.0)
+            hdArc(d, cx, cy, rA, a0, HD_A0 + HD_SWEEP, aw * 1.5, HD_CAP_BUTT)
+        } else {
+            hudCol(d, s, HC_BAD, 0.85)
+            hdArc(d, cx, cy, rA, a0, HD_A0 + HD_SWEEP, aw, HD_CAP_BUTT)
+        }
+    }
+    # active arc
+    if have and f > 0.001 {
+        let top: f64 = HD_A0 + HD_SWEEP * f
+        let redA: f64 = HD_A0 + HD_SWEEP * red / vmax
+        if hudHave(t.rpm_redline) and top > redA {
+            hudCol(d, s, HC_ACCENT, 1.0)
+            hdArc(d, cx, cy, rA, HD_A0, redA, aw, HD_CAP_BUTT)
+        } else {
+            hudCol(d, s, HC_ACCENT, 1.0)
+            hdArc(d, cx, cy, rA, HD_A0, top, aw, HD_CAP_BUTT)
+        }
+    }
+    # captions
+    hudCaption(d, s, cx, cy + r * 0.3, hdJoin(label, " x1000"), r * 0.085, HD_CENTER | HD_BASE)
+    # digital value under the hub
+    if have {
+        if flashOn {
+            hudCol(d, s, HC_BAD, 1.0)
+        } else {
+            hudCol(d, s, HC_TEXT, 1.0)
+        }
+        hdText(d, cx, cy + r * 0.52, hdNum(s.rpmV, 0), r * 0.2, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+    } else {
+        hudDash(d, s, cx, cy + r * 0.52, r * 0.2, HD_CENTER)
+    }
+    if have {
+        let a: f64 = HD_A0 + HD_SWEEP * f
+        # shadow then needle
+        hdColor(d, 0x000000, 0.35)
+        hudNeedle(d, s, cx + r * 0.012, cy + r * 0.018, a, r * 0.8, r * 0.14, r * 0.028, HC_NEEDLE)
+        hudNeedle(d, s, cx, cy, a, r * 0.8, r * 0.14, r * 0.028, HC_NEEDLE)
+    }
+    hdColor(d, 0x0C0F13, 1.0)
+    hdCircle(d, cx, cy, r * 0.075)
+    hudCol(d, s, HC_NEEDLE, 1.0)
+    hdArc(d, cx, cy, r * 0.075, 0.0, 6.283185307179586, r * 0.016, HD_CAP_BUTT)
+}
+
+function hudTachDigital(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, r: f64, vmax: f64, red: f64, over: bool, flashOn: bool) -> void {
+    let w: f64 = r * 2.0
+    hudPanel(d, s, c, cx - r, cy - r * 0.62, w, r * 1.24, r * 0.12)
+    let n: i32 = 32
+    let x0: f64 = cx - r * 0.88
+    let segW: f64 = r * 1.76 / (n as f64)
+    let have: bool = hudHave(t.rpm)
+    for i in 0 to n step 1 {
+        let v: f64 = (i as f64 + 0.5) / (n as f64) * vmax
+        let lit: bool = have and v <= s.rpmV
+        let isRed: bool = hudHave(t.rpm_redline) and v >= red
+        if lit {
+            if isRed {
+                if flashOn {
+                    hudCol(d, s, HC_TEXT, 1.0)
+                } else {
+                    hudCol(d, s, HC_BAD, 1.0)
+                }
+            } else {
+                hudCol(d, s, HC_ACCENT, 1.0)
+            }
+        } else {
+            if isRed {
+                hudCol(d, s, HC_BAD, 0.22)
+            } else {
+                hudCol(d, s, HC_FAINT, 1.0)
+            }
+        }
+        hdRect(d, x0 + (i as f64) * segW, cy - r * 0.5, segW * 0.72, r * 0.24)
+    }
+    if have {
+        if flashOn {
+            hudCol(d, s, HC_BAD, 1.0)
+        } else {
+            hudCol(d, s, HC_TEXT, 1.0)
+        }
+        hdText(d, cx, cy + r * 0.28, hdNum(s.rpmV, 0), r * 0.42, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+    } else {
+        hudDash(d, s, cx, cy + r * 0.28, r * 0.42, HD_CENTER)
+    }
+    hudCaption(d, s, cx, cy + r * 0.5, hudLabel(s, HL_RPM), r * 0.1, HD_CENTER | HD_BASE)
+}
+
+# Speedometer. The value is in the unit of the config.
+export function hudSpeed(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, r: f64) -> void {
+    let vmax: f64 = hudSpeedMax(c)
+    let have: bool = hudHave(t.speed_ms)
+    let v: f64 = hdMaxF(s.spdV, 0.0)
+    let f: f64 = hdClampF(v / vmax, 0.0, 1.0)
+    let unit: string = hudSpeedUnit(s, c)
+    if c.speed_digital != 0 {
+        hudPanel(d, s, c, cx - r, cy - r * 0.62, r * 2.0, r * 1.24, r * 0.12)
+        if have {
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, cx + r * 0.2, cy + r * 0.3, hdNum(v, 0), r * 0.7, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, cx + r * 0.2, cy + r * 0.3, r * 0.7, HD_CENTER)
+        }
+        hudCaption(d, s, cx + r * 0.2, cy + r * 0.52, unit, r * 0.13, HD_CENTER | HD_BASE)
+        # vertical bar on the left that follows the speed
+        hudCol(d, s, HC_FAINT, 1.0)
+        hdRRect(d, cx - r * 0.82, cy - r * 0.45, r * 0.1, r * 0.9, r * 0.05, 0.0)
+        hudCol(d, s, HC_ACCENT, 1.0)
+        let bh: f64 = hdMaxF(r * 0.9 * f, r * 0.1)
+        hdRRect(d, cx - r * 0.82, cy + r * 0.45 - bh, r * 0.1, bh, r * 0.05, 0.0)
+        return
+    }
+    hudDialScale(d, s, cx, cy, r, vmax, 20.0, 10.0, 2, 1.0, vmax + 1.0)
+    let rA: f64 = r * 0.925
+    let aw: f64 = r * 0.04
+    if have and f > 0.001 {
+        hudCol(d, s, HC_ACCENT, 1.0)
+        hdArc(d, cx, cy, rA, HD_A0, HD_A0 + HD_SWEEP * f, aw, HD_CAP_BUTT)
+    }
+    hudCaption(d, s, cx, cy + r * 0.27, unit, r * 0.09, HD_CENTER | HD_BASE)
+    if have {
+        hudCol(d, s, HC_TEXT, 1.0)
+        hdText(d, cx, cy + r * 0.57, hdNum(v, 0), r * 0.26, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        let a: f64 = HD_A0 + HD_SWEEP * f
+        hdColor(d, 0x000000, 0.35)
+        hudNeedle(d, s, cx + r * 0.012, cy + r * 0.018, a, r * 0.8, r * 0.14, r * 0.028, HC_NEEDLE)
+        hudNeedle(d, s, cx, cy, a, r * 0.8, r * 0.14, r * 0.028, HC_NEEDLE)
+    } else {
+        hudDash(d, s, cx, cy + r * 0.57, r * 0.26, HD_CENTER)
+    }
+    hdColor(d, 0x0C0F13, 1.0)
+    hdCircle(d, cx, cy, r * 0.075)
+    hudCol(d, s, HC_NEEDLE, 1.0)
+    hdArc(d, cx, cy, r * 0.075, 0.0, 6.283185307179586, r * 0.016, HD_CAP_BUTT)
+}
+
+# The gear letter or number: R for reverse, N for neutral. Under it a bar shows clutch slip.
+export function hudGear(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, size: f64) -> void {
+    hudPanel(d, s, c, cx - size * 0.42, cy - size * 0.55, size * 0.84, size * 1.18, size * 0.1)
+    let have: bool = hudHave(t.gear)
+    if not have {
+        hudDash(d, s, cx, cy + size * 0.2, size * 0.7, HD_CENTER)
+    } else {
+        let g: i32 = hdRoundI(t.gear)
+        let mut text: string = "N"
+        let mut role: i32 = HC_GOOD
+        if g < 0 {
+            text = "R"
+            role = HC_WARN
+        } elif g > 0 {
+            text = hdNumPad(t.gear, 1)
+            role = HC_TEXT
+        }
+        let slip: f64 = hdAbsF(t.clutch_slip_rads)
+        let mut a: f64 = 1.0
+        if hudHave(t.clutch_slip_rads) {
+            a = 1.0 - 0.45 * (1.0 - exp(-slip / 40.0))
+        }
+        hdColor(d, hudRole(s, role), a)
+        hdText(d, cx, cy + size * 0.2, text, size * 0.8, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+    }
+    # clutch slip hint
+    let bx: f64 = cx - size * 0.3
+    let bw: f64 = size * 0.6
+    let by: f64 = cy + size * 0.5
+    hudCol(d, s, HC_FAINT, 1.0)
+    hdRRect(d, bx, by, bw, size * 0.06, size * 0.03, 0.0)
+    if hudHave(t.clutch_slip_rads) {
+        let f: f64 = 1.0 - exp(-hdAbsF(t.clutch_slip_rads) / 40.0)
+        if f > 0.02 {
+            hudCol(d, s, HC_WARN, 1.0)
+            hdRRect(d, bx, by, hdMaxF(bw * f, size * 0.06), size * 0.06, size * 0.03, 0.0)
+        }
+    }
+}
+
+# How many of the n shift LEDs are lit at an engine speed: none below start * shift, one more for
+# each n-th of the way up to the shift point, all of them at the shift point.
+export function hudShiftLit(n: i32, startFrac: f64, rpm: f64, shift: f64) -> i32 {
+    let lo: f64 = shift * startFrac
+    if rpm < lo + 1.0 {
+        return 0
+    }
+    let f: f64 = (rpm - lo) / hdMaxF(shift - lo, 1.0)
+    let k: i32 = (floor(f * (n as f64)) as i32) + 1
+    if k > n {
+        return n
+    }
+    return k
+}
+
+# Shift lights: a row of LEDs that fills from the left toward the shift point and flashes past it.
+export function hudShiftLights(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, width: f64) -> void {
+    let n: i32 = c.shift_leds
+    if n < 3 {
+        return
+    }
+    let have: bool = hudHave(t.rpm) and hudHave(t.rpm_shift)
+    let step: f64 = width / (n as f64)
+    let rad: f64 = step * 0.36
+    let mut lit: i32 = 0
+    let mut flashing: bool = false
+    if have {
+        lit = hudShiftLit(n, c.shift_start, s.rpmV, t.rpm_shift)
+        flashing = s.shiftHold > 0.0 or s.rpmV >= t.rpm_shift
+    }
+    let blink: bool = sin(s.shiftT * 6.283185307179586 * 7.0) > 0.0
+    for i in 0 to n step 1 {
+        let x: f64 = cx - width * 0.5 + (i as f64 + 0.5) * step
+        let q: f64 = (i as f64) / ((n - 1) as f64)
+        let mut role: i32 = HC_SHIFT_A
+        if q > 0.45 {
+            role = HC_SHIFT_B
+        }
+        if q > 0.78 {
+            role = HC_SHIFT_C
+        }
+        let mut on: bool = i < lit
+        if flashing {
+            on = blink
+            role = HC_SHIFT_C
+        }
+        if not have {
+            on = false
+        }
+        if on {
+            hdColor(d, hudRole(s, role), 0.2)
+            hdCircle(d, x, cy, rad * 1.9)
+            hdColor(d, hudRole(s, role), 1.0)
+            hdCircle(d, x, cy, rad)
+            hdColor(d, 0xFFFFFF, 0.35)
+            hdCircle(d, x - rad * 0.2, cy - rad * 0.25, rad * 0.4)
+        } else {
+            hudCol(d, s, HC_FAINT, 1.0)
+            hdCircle(d, x, cy, rad)
+            hdColor(d, hudRole(s, role), 0.12)
+            hdCircle(d, x, cy, rad)
+        }
+    }
+}
+
+# A compact ring for the small layouts: a 270 degree rpm arc, the speed inside and the gear in a
+# small box.
+export function hudCompact(d: ptr<HudDisplay>, s: ptr<HudState>, c: ptr<HudConfig>, t: ptr<HudTelemetry>, cx: f64, cy: f64, r: f64, showRpm: bool, showSpeed: bool, showGear: bool) -> void {
+    let vmax: f64 = hudTachMax(c, t)
+    let rA: f64 = r * 0.9
+    let aw: f64 = r * 0.1
+    hdColor(d, 0x080A0D, 0.55)
+    hdCircle(d, cx, cy, r)
+    if showRpm {
+        hudCol(d, s, HC_FAINT, 1.0)
+        hdArc(d, cx, cy, rA, HD_A0, HD_A0 + HD_SWEEP, aw, HD_CAP_BUTT)
+        let have: bool = hudHave(t.rpm)
+        let f: f64 = hdClampF(s.rpmV / vmax, 0.0, 1.0)
+        if hudHave(t.rpm_redline) {
+            let ra: f64 = HD_A0 + HD_SWEEP * t.rpm_redline / vmax
+            hudCol(d, s, HC_BAD, 0.35)
+            hdArc(d, cx, cy, rA, ra, HD_A0 + HD_SWEEP, aw, HD_CAP_BUTT)
+        }
+        if have and f > 0.001 {
+            let over: bool = hudHave(t.rpm_redline) and s.rpmV >= t.rpm_redline
+            let flashOn: bool = over and c.redline_flash != 0 and sin(s.redlineT * 6.283185307179586 * 5.0) > 0.0
+            if flashOn or (over and c.redline_flash == 0) {
+                hudCol(d, s, HC_BAD, 1.0)
+            } else {
+                hudCol(d, s, HC_ACCENT, 1.0)
+            }
+            hdArc(d, cx, cy, rA, HD_A0, HD_A0 + HD_SWEEP * f, aw, HD_CAP_BUTT)
+        }
+    }
+    if showSpeed {
+        let have: bool = hudHave(t.speed_ms)
+        if have {
+            hudCol(d, s, HC_TEXT, 1.0)
+            hdText(d, cx, cy + r * 0.2, hdNum(hdMaxF(s.spdV, 0.0), 0), r * 0.62, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, cx, cy + r * 0.2, r * 0.62, HD_CENTER)
+        }
+        hudCaption(d, s, cx, cy + r * 0.48, hudSpeedUnit(s, c), r * 0.17, HD_CENTER | HD_BASE)
+    }
+    if showGear {
+        let gx: f64 = cx + r * 1.32
+        let gy: f64 = cy
+        hdColor(d, 0x0B0E12, 0.9)
+        hdRRect(d, gx - r * 0.2, gy - r * 0.26, r * 0.4, r * 0.5, r * 0.08, 0.0)
+        hudCol(d, s, HC_EDGE, 1.0)
+        hdRRect(d, gx - r * 0.2, gy - r * 0.26, r * 0.4, r * 0.5, r * 0.08, 1.0)
+        if hudHave(t.gear) {
+            let g: i32 = hdRoundI(t.gear)
+            let mut text: string = "N"
+            let mut role: i32 = HC_GOOD
+            if g < 0 {
+                text = "R"
+                role = HC_WARN
+            } elif g > 0 {
+                text = hdNumPad(t.gear, 1)
+                role = HC_TEXT
+            }
+            hudCol(d, s, role, 1.0)
+            hdText(d, gx, gy + r * 0.14, text, r * 0.4, HD_FACE_BOLD, HD_CENTER | HD_BASE)
+        } else {
+            hudDash(d, s, gx, gy + r * 0.14, r * 0.4, HD_CENTER)
+        }
+    }
+}

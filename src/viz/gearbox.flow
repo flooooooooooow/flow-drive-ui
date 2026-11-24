@@ -1,0 +1,945 @@
+# @module viz.gearbox
+# The gearbox drawing: an animated cutaway of the three-shaft box and a schematic of the same box,
+# drawn from the drivetrain state with the 2D drawing layer of the HUD (hud.draw). See
+# docs/powertrain-viz.md for the state fields and the layout rules.
+#
+# Cutaway. The shafts run left to right. The gears are discs across the shafts, seen from the side with
+# a tilt of the view about the vertical axis, so each disc is an ellipse and its teeth are visible all
+# around. A point at radius r and angle a of a gear is drawn at (cx + r sin a st, cy - r cos a) with st
+# the sine of the tilt. Pitch circles scale with the tooth counts of viz.gears, all pairs with one
+# module. Teeth turn at the true angular speeds scaled by one common factor (see vizGearUpdate), and
+# gears that mesh get their phase from vzMeshPhase, so the teeth interleave at every frame.
+#
+# Layout of the box on the axial axis (left to right): flywheel and clutch disc, input shaft, the
+# constant-mesh pair, gears 5 and 6 with their synchroniser, 3 and 4, 1 and 2, reverse, then the output
+# flange. The synchroniser ring of the selected gear is slid onto the gear dogs. During a shift the
+# ring of the old gear goes back to neutral, the shift rail moves to the new synchroniser and the new
+# ring slides in over the shift time of the model. Names carry a viz prefix.
+
+import hud.draw { HudDisplay, hdColor, hdRRect, hdRect, hdLine, hdCircle, hdArc, hdPoly, hdClip, hdClipReset, hdOrigin, hdLayoutScale, hdMinF, hdMaxF, hdClampF, HD_CAP_BUTT, HD_CAP_ROUND }
+import hud.text { hdNum, hdJoin, HD_LEFT, HD_CENTER, HD_RIGHT }
+import viz.prim { VZ_PI, VZ_TAU, VZ_PANEL, VZ_EDGE, VZ_TEXT, VZ_DIM, VZ_FAINT, VZ_GRID, VZ_CYAN, VZ_ORANGE, VZ_GREEN, VZ_AMBER, VZ_RED, VZ_STEEL, VZ_STEEL_DK, VZ_BLUE, VZ_VIOLET, vzMix, vzHeat, vzLoad, vzText, vzTextB, vzPanel, vzEllipse, vzEllipseRing, vzMeshPhase, vzTeeth, vzChart }
+import viz.gears { VizBox, VizSpeeds, VizFlow, vizBoxNew, vizBoxRatio, vizGearSign, vizShaftSpeeds, vizFreeGearSpeed, vizTorqueFlow }
+import viz.state { VizState }
+import vehicle.drivetrain { DtrParams }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const VIZ_GB_W: f64 = 930.0
+export const VIZ_GB_H: f64 = 290.0
+export const VIZ_VIEW_CUTAWAY: i32 = 0
+export const VIZ_VIEW_SCHEMATIC: i32 = 1
+export const VIZ_HIST_N: i32 = 120
+
+export struct VizGearView {
+    box: VizBox,
+    mode: i32,
+    visible: i32,
+    slide: f64,
+    # placement, set by the layout (viz.ui): origin in layout points and the layout scale
+    px: f64,
+    py: f64,
+    k: f64,
+    noClip: i32,
+    showTable: i32,
+    w: f64,
+    tilt: f64,
+    capDeg: f64,
+    phiEng: f64,
+    phiIn: f64,
+    phiOut: f64,
+    phiCar: f64,
+    phiL: f64,
+    phiR: f64,
+    phiSpider: f64,
+    fromGear: i32,
+    lastGear: i32,
+    slow: f64,
+    kv: f64,
+    heat: f64,
+    hist: ptr<f64>,
+    histMark: ptr<f64>,
+    histPos: i32,
+    histClock: f64,
+    buf: ptr<f64>,
+    time: f64,
+    wEng: f64,
+    wIn: f64,
+    wCtr: f64,
+    wOut: f64,
+    wCar: f64,
+    wL: f64,
+    wR: f64,
+    flowIn: f64,
+    shiftP: f64,
+    tOutNow: f64,
+    tInNow: f64
+}
+
+export function vizGearViewNew(p: DtrParams) -> ptr<VizGearView> {
+    let v: ptr<VizGearView> = calloc(1, sizeof<VizGearView>()) as ptr<VizGearView>
+    v.box = vizBoxNew(p)
+    v.mode = VIZ_VIEW_CUTAWAY
+    v.visible = 1
+    v.slide = 0.0
+    v.k = 1.0
+    v.px = 12.0
+    v.py = 200.0
+    v.showTable = 1
+    v.w = VIZ_GB_W
+    v.tilt = 0.34
+    v.capDeg = 7.0
+    v.fromGear = 1
+    v.lastGear = 1
+    v.slow = 1.0
+    v.kv = 1.0
+    v.hist = calloc(VIZ_HIST_N as i64, 8) as ptr<f64>
+    v.histMark = calloc(VIZ_HIST_N as i64, 8) as ptr<f64>
+    v.buf = calloc(64, 8) as ptr<f64>
+    return v
+}
+
+# ---- update --------------------------------------------------------------------------------------
+
+function vzAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Mean speed of the driven wheels, rad/s.
+export function vizDrivenWheelSpeed(s: ptr<VizState>) -> f64 {
+    let rear: f64 = 0.5 * (s.wheel_w_rl + s.wheel_w_rr)
+    let front: f64 = 0.5 * (s.wheel_w_fl + s.wheel_w_fr)
+    return (1.0 - s.front_share) * rear + s.front_share * front
+}
+
+# Advance the animation by dt seconds of simulated time since the last call (the time between drawn
+# frames). Integrates the visual angles of the shafts. The angles advance at the true speeds times a
+# common factor kv, chosen so that the fastest element turns capDeg degrees per frame at most, with a
+# rate that still rises with rpm: a frame turns capDeg times (0.25 + 0.75 (w / wTop)^0.6) degrees.
+# The factor is 1 when the true motion is slower than that, and view.slow reports 1 / kv.
+export function vizGearUpdate(v: ptr<VizGearView>, s: ptr<VizState>, dt: f64) -> void {
+    let b: VizBox = v.box
+    let wEng: f64 = s.rpm * 0.10471975511965977
+    let gear: i32 = s.gear as i32
+    let wDrv: f64 = vizDrivenWheelSpeed(s)
+    let mut fd: f64 = b.fd
+    if b.kind == 1 {
+        fd = 1.0
+    }
+    let wProp: f64 = wDrv * fd
+    let sp: VizSpeeds = vizShaftSpeeds(b, gear, wEng, s.clutch_slip_rads, wProp)
+    v.wEng = wEng
+    v.wIn = sp.wIn
+    v.wCtr = sp.wCtr
+    v.wOut = sp.wOut
+    if b.kind == 1 {
+        v.wIn = wEng
+        v.wOut = wDrv
+        v.wCar = wDrv
+        v.wCtr = wDrv
+    }
+    v.wCar = 0.5 * (s.wheel_w_rl + s.wheel_w_rr)
+    if s.front_share > 0.5 {
+        v.wCar = 0.5 * (s.wheel_w_fl + s.wheel_w_fr)
+    }
+    v.wL = s.wheel_w_rl
+    v.wR = s.wheel_w_rr
+    v.time = v.time + dt
+    if gear > 0 {
+        v.lastGear = gear
+    }
+    # the gear the shift started from
+    if s.shift_timer_s > 0.0 and gear == 0 {
+        v.fromGear = v.lastGear
+    } else {
+        v.fromGear = gear
+        if gear == 0 {
+            v.fromGear = v.lastGear
+        }
+    }
+    v.shiftP = 0.0
+    if s.shift_timer_s > 0.0 and s.shift_time_s > 0.0 {
+        v.shiftP = hdClampF(1.0 - s.shift_timer_s / s.shift_time_s, 0.0, 1.0)
+    }
+    if dt <= 0.0 {
+        return
+    }
+    let mut wMax: f64 = vzAbs(wEng)
+    wMax = hdMaxF(wMax, vzAbs(v.wIn))
+    wMax = hdMaxF(wMax, vzAbs(v.wCtr))
+    wMax = hdMaxF(wMax, vzAbs(v.wOut))
+    wMax = hdMaxF(wMax, vzAbs(v.wL))
+    wMax = hdMaxF(wMax, vzAbs(v.wR))
+    let wTop: f64 = hdMaxF(s.rpm_redline * 0.10471975511965977, 100.0)
+    let cap: f64 = v.capDeg * 0.017453292519943295 * (0.25 + 0.75 * pow(hdMinF(1.0, wMax / wTop), 0.6))
+    let mut kv: f64 = 1.0
+    if wMax * dt > cap {
+        kv = cap / (wMax * dt)
+    }
+    v.kv = kv
+    v.slow = 1.0 / kv
+    v.phiEng = v.phiEng + wEng * dt * kv
+    v.phiIn = v.phiIn + v.wIn * dt * kv
+    v.phiOut = v.phiOut + v.wOut * dt * kv
+    v.phiCar = v.phiCar + v.wCar * dt * kv
+    v.phiL = v.phiL + v.wL * dt * kv
+    v.phiR = v.phiR + v.wR * dt * kv
+    v.phiSpider = v.phiSpider + 0.5 * (v.wL - v.wR) * dt * kv
+    # clutch friction heat, a smoothed power in kW scaled to 0..1 at 30 kW
+    let pSlip: f64 = vzAbs(s.clutch_slip_rads * s.clutch_torque_nm)
+    let target: f64 = hdMinF(pSlip / 30000.0, 1.0)
+    let a: f64 = hdMinF(1.0, dt * 4.0)
+    if target > v.heat {
+        v.heat = v.heat + (target - v.heat) * hdMinF(1.0, dt * 20.0)
+    } else {
+        v.heat = v.heat + (target - v.heat) * a * 0.4
+    }
+    # history of the torque at the output shaft, one sample per 25 ms of simulated time, in 0..1
+    v.histClock = v.histClock + dt
+    let f: VizFlow = vizTorqueFlow(b, gear, s.clutch_torque_nm, v.wIn)
+    v.tOutNow = f.tOut
+    v.tInNow = f.tIn
+    while v.histClock >= 0.025 {
+        v.histClock = v.histClock - 0.025
+        v.hist[v.histPos] = f.tOut
+        let mut mark: f64 = 0.0
+        if s.shift_timer_s > 0.0 {
+            mark = 1.0
+        }
+        v.histMark[v.histPos] = mark
+        v.histPos = (v.histPos + 1) % VIZ_HIST_N
+    }
+}
+
+# ---- geometry ------------------------------------------------------------------------------------
+
+const GB_M: f64 = 2.3
+const GB_X0: f64 = 20.0
+const GB_YO: f64 = 80.0
+
+# Axial position of the slots, before the tilt.
+function gbAxPair(gear: i32) -> f64 {
+    # 1 .. 6 and 7 (reverse)
+    if gear == 5 {
+        return 140.0
+    }
+    if gear == 6 {
+        return 186.0
+    }
+    if gear == 3 {
+        return 232.0
+    }
+    if gear == 4 {
+        return 278.0
+    }
+    if gear == 1 {
+        return 324.0
+    }
+    if gear == 2 {
+        return 370.0
+    }
+    return 416.0
+}
+
+# The synchroniser of a gear and the side it engages: 0 sync C (5 left, 6 right), 1 sync B (3, 4), 2 sync A (1, 2), 3 reverse.
+function gbSyncOf(gear: i32) -> i32 {
+    if gear == 5 or gear == 6 {
+        return 0
+    }
+    if gear == 3 or gear == 4 {
+        return 1
+    }
+    if gear == 1 or gear == 2 {
+        return 2
+    }
+    if gear == 7 {
+        return 3
+    }
+    return -1
+}
+
+function gbSide(gear: i32) -> f64 {
+    if gear == 5 or gear == 3 or gear == 1 or gear == 7 {
+        return -1.0
+    }
+    return 1.0
+}
+
+function gbSyncAx(j: i32) -> f64 {
+    if j == 0 {
+        return 163.0
+    }
+    if j == 1 {
+        return 255.0
+    }
+    if j == 2 {
+        return 347.0
+    }
+    return 439.0
+}
+
+# Slide of synchroniser j in -1 .. 1 for the gear state and the progress of a shift.
+export function vizSyncSlide(gear: i32, fromGear: i32, pending: i32, p: f64, shifting: bool, j: i32) -> f64 {
+    let mut pos: f64 = 0.0
+    if !shifting {
+        if gear > 0 and gbSyncOf(gear) == j {
+            return gbSide(gear)
+        }
+        return 0.0
+    }
+    # shifting: the old sync goes to neutral in the first 35 percent, the new one engages in the last 35 percent
+    if fromGear > 0 and gbSyncOf(fromGear) == j {
+        let q: f64 = hdClampF(1.0 - p / 0.35, 0.0, 1.0)
+        pos = gbSide(fromGear) * q
+    }
+    if pending > 0 and gbSyncOf(pending) == j {
+        let q: f64 = hdClampF((p - 0.65) / 0.35, 0.0, 1.0)
+        if gbSyncOf(fromGear) == j and fromGear != pending {
+            pos = gbSide(pending) * q
+            if p < 0.5 {
+                pos = gbSide(fromGear) * hdClampF(1.0 - p / 0.35, 0.0, 1.0)
+            }
+        } else {
+            pos = gbSide(pending) * q
+        }
+    }
+    return pos
+}
+
+function gbPitchR(z: i32) -> f64 {
+    return (z as f64) * GB_M * 0.5
+}
+
+# Screen x of an axial position.
+function gbSx(v: ptr<VizGearView>, ax: f64) -> f64 {
+    let st: f64 = v.tilt
+    let ct: f64 = sqrt(1.0 - st * st)
+    return GB_X0 + ax * ct
+}
+
+# One gear disc: body, teeth, hub. rp is the pitch radius, mod the module, phi the tooth phase. glow is the
+# load colour weight 0..1 and sel marks a gear on the power path.
+function gbGearT(d: ptr<HudDisplay>, v: ptr<VizGearView>, st: f64, sx: f64, cy: f64, z: i32, rp: f64, phi: f64, body: i32, glow: f64, alpha: f64) -> void {
+    let rr: f64 = rp - 1.15 * GB_M
+    let col: i32 = vzMix(body, VZ_ORANGE, glow)
+    # back face, offset along the axis, then the front face
+    hdColor(d, vzMix(col, 0x0A0D12, 0.55), alpha)
+    vzEllipse(d, sx + 5.0, cy, (rr + 0.8 * GB_M) * st, rr + 0.8 * GB_M)
+    hdColor(d, col, alpha)
+    vzEllipse(d, sx, cy, rr * st, rr)
+    vzTeeth(d, v.buf, sx, cy, st, z, rp, GB_M, phi)
+    hdColor(d, vzMix(col, 0x0A0D12, 0.55), alpha)
+    vzEllipse(d, sx, cy, rr * st * 0.45, rr * 0.45)
+    # a mark on the face so that the rotation of a smooth disc can be seen
+    hdColor(d, vzMix(col, 0xFFFFFF, 0.5), alpha)
+    hdLine(d, sx + rr * 0.5 * sin(phi) * st, cy - rr * 0.5 * cos(phi), sx + rr * 0.85 * sin(phi) * st, cy - rr * 0.85 * cos(phi), 1.3, HD_CAP_ROUND)
+}
+
+function gbGear(d: ptr<HudDisplay>, v: ptr<VizGearView>, sx: f64, cy: f64, z: i32, rp: f64, phi: f64, body: i32, glow: f64, alpha: f64) -> void {
+    gbGearT(d, v, v.tilt, sx, cy, z, rp, phi, body, glow, alpha)
+}
+
+# A shaft with a key that turns with it.
+function gbShaft(d: ptr<HudDisplay>, x0: f64, x1: f64, y: f64, r: f64, phi: f64, col: i32, alpha: f64) -> void {
+    hdColor(d, col, alpha)
+    hdRect(d, x0, y - r, x1 - x0, 2.0 * r)
+    hdColor(d, vzMix(col, 0xFFFFFF, 0.35), alpha)
+    hdRect(d, x0, y - r, x1 - x0, 1.2)
+    hdColor(d, vzMix(col, 0x000000, 0.45), alpha)
+    hdRect(d, x0, y + r - 1.2, x1 - x0, 1.2)
+    # key: a bright dash that travels up and down with cos(phi), visible on the near half turn
+    let c: f64 = cos(phi)
+    let sn: f64 = sin(phi)
+    if sn > 0.0 {
+        hdColor(d, 0xFFFFFF, 0.55 * sn)
+        hdRect(d, x0, y - 0.7 * r * c - 0.6, x1 - x0, 1.2)
+    }
+}
+
+function gbLoadF(t: f64) -> f64 {
+    return hdClampF(sqrt(vzAbs(t) / 600.0), 0.0, 1.0)
+}
+
+# The clutch: flywheel at the engine speed, friction disc at the input shaft speed, a gap that follows
+# the pedal, a colour for the friction heat.
+function gbClutch(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>) -> void {
+    let st: f64 = v.tilt
+    let y: f64 = GB_YO
+    let sxF: f64 = gbSx(v, 6.0)
+    let gap: f64 = 4.0 + 12.0 * hdClampF(s.clutch_pedal, 0.0, 1.0)
+    let sxD: f64 = gbSx(v, 6.0) + 10.0 + gap
+    # flywheel
+    hdColor(d, vzMix(VZ_STEEL_DK, VZ_STEEL, 0.4), 0.95)
+    vzEllipse(d, sxF, y, 46.0 * st, 46.0)
+    hdColor(d, vzMix(VZ_STEEL_DK, VZ_STEEL, 0.1), 1.0)
+    vzEllipse(d, sxF, y, 30.0 * st, 30.0)
+    for i in 0 to 6 step 1 {
+        let a: f64 = v.phiEng + (i as f64) * VZ_TAU / 6.0
+        hdColor(d, VZ_STEEL, 0.9)
+        hdLine(d, sxF + 12.0 * sin(a) * st, y - 12.0 * cos(a), sxF + 28.0 * sin(a) * st, y - 28.0 * cos(a), 1.6, HD_CAP_BUTT)
+    }
+    hdColor(d, 0x1A2029, 1.0)
+    vzEllipse(d, sxF, y, 7.0 * st, 7.0)
+    # friction disc: colour from the heat
+    let hc: i32 = vzHeat(0.15 + 0.65 * v.heat)
+    hdColor(d, vzMix(VZ_STEEL, hc, 0.35 + 0.65 * v.heat), 0.95)
+    vzEllipse(d, sxD, y, 38.0 * st, 38.0)
+    hdColor(d, hc, 0.9)
+    vzEllipseRing(d, sxD, y, 33.0 * st, 33.0, 2.6)
+    hdColor(d, vzMix(VZ_STEEL_DK, 0x000000, 0.3), 1.0)
+    vzEllipse(d, sxD, y, 14.0 * st, 14.0)
+    for i in 0 to 4 step 1 {
+        let a: f64 = v.phiIn + (i as f64) * VZ_TAU / 4.0
+        hdColor(d, 0xE8ECF2, 0.85)
+        hdLine(d, sxD + 15.0 * sin(a) * st, y - 15.0 * cos(a), sxD + 32.0 * sin(a) * st, y - 32.0 * cos(a), 1.4, HD_CAP_BUTT)
+    }
+    vzText(d, sxF + 4.0, y + 58.0, "FLYWHEEL", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    vzText(d, sxF + 14.0, y + 68.0, "CLUTCH DISC", 7.5, HD_CENTER, VZ_DIM, 1.0)
+}
+
+# ---- synchroniser, ring and fork ------------------------------------------------------------------
+
+function gbSync(d: ptr<HudDisplay>, v: ptr<VizGearView>, j: i32, slide: f64, load: f64, active: bool) -> void {
+    let sx: f64 = gbSx(v, gbSyncAx(j))
+    let y: f64 = GB_YO
+    let st: f64 = v.tilt
+    let col: i32 = vzMix(VZ_STEEL, VZ_ORANGE, load)
+    # hub, fixed to the output shaft
+    hdColor(d, vzMix(VZ_STEEL_DK, VZ_STEEL, 0.5), 1.0)
+    hdRect(d, sx - 7.0, y - 13.0, 14.0, 26.0)
+    # ring, slid by up to 10 points toward the gear
+    let rx: f64 = sx + slide * 9.0
+    hdColor(d, col, 1.0)
+    hdRect(d, rx - 8.0, y - 17.0, 16.0, 4.0)
+    hdRect(d, rx - 8.0, y + 13.0, 16.0, 4.0)
+    # dog teeth
+    hdColor(d, vzMix(col, 0xFFFFFF, 0.3), 1.0)
+    hdRect(d, rx - 8.0, y - 13.0, 16.0, 1.6)
+    hdRect(d, rx - 8.0, y + 11.4, 16.0, 1.6)
+    # fork: a yoke on the ring from above and the rail
+    let fc: i32 = if active { VZ_CYAN } else { VZ_STEEL_DK }
+    hdColor(d, fc, 1.0)
+    hdRect(d, rx - 1.0, y - 17.0 - 26.0, 2.0, 26.0)
+    hdRect(d, rx - 8.0, y - 20.0, 16.0, 2.0)
+}
+
+# ---- cutaway -------------------------------------------------------------------------------------
+
+function gbCutaway(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>) -> void {
+    let b: VizBox = v.box
+    let gear: i32 = s.gear as i32
+    let pending: i32 = s.gear_pending as i32
+    let shifting: bool = s.shift_timer_s > 0.0
+    let st: f64 = v.tilt
+    let yO: f64 = GB_YO
+    let a: f64 = (b.sumTeeth as f64) * GB_M * 0.5
+    let yC: f64 = yO + a
+    let flow: VizFlow = vizTorqueFlow(b, gear, s.clutch_torque_nm, v.wIn)
+    let fIn: f64 = gbLoadF(flow.tIn)
+    let fCtr: f64 = gbLoadF(flow.tCtr)
+    let fOut: f64 = gbLoadF(flow.tOut)
+    # housing outline
+    hdColor(d, VZ_EDGE, 0.8)
+    hdRRect(d, gbSx(v, 76.0), 16.0, gbSx(v, 462.0) - gbSx(v, 76.0), 224.0, 8.0, 1.2)
+    # shafts
+    gbShaft(d, gbSx(v, 30.0), gbSx(v, 96.0), yO, 4.0, v.phiIn, vzMix(VZ_STEEL_DK, VZ_ORANGE, fIn), 1.0)
+    let mut phiCin: f64 = vzMeshPhase(v.phiIn, b.zIn, b.zCin, VZ_PI, 0.0)
+    gbShaft(d, gbSx(v, 104.0), gbSx(v, 452.0), yO, 4.5, v.phiOut, vzMix(VZ_STEEL_DK, VZ_ORANGE, fOut), 1.0)
+    gbShaft(d, gbSx(v, 84.0), gbSx(v, 432.0), yC, 5.0, phiCin, vzMix(VZ_STEEL_DK, VZ_ORANGE, fCtr), 1.0)
+    # clutch
+    gbClutch(d, v, s)
+    # constant mesh pair
+    let sxK: f64 = gbSx(v, 96.0)
+    let onPath: bool = gear > 0
+    let kLoad: f64 = if onPath { fIn } else { 0.0 }
+    gbGear(d, v, sxK, yO, b.zIn, gbPitchR(b.zIn), v.phiIn, VZ_STEEL, kLoad, 0.97)
+    gbGear(d, v, sxK, yC, b.zCin, gbPitchR(b.zCin), phiCin, VZ_STEEL_DK, if onPath { fCtr } else { 0.0 }, 0.97)
+    # gear pairs, drawn from the right so the nearer ones overlap the farther
+    for q in 0 to 6 step 1 {
+        let gi: i32 = 6 - q
+        let k: i32 = gi - 1
+        let sx: f64 = gbSx(v, gbAxPair(gi))
+        let zc: i32 = b.zc[k]
+        let zo: i32 = b.zo[k]
+        let engaged: bool = gi == gear
+        let phiCg: f64 = phiCin + (gi as f64) * 0.9
+        let phiOg: f64 = vzMeshPhase(phiCg, zc, zo, 0.0, VZ_PI)
+        let lc: f64 = if engaged { fCtr } else { 0.0 }
+        let lo: f64 = if engaged { fOut } else { 0.0 }
+        gbGear(d, v, sx, yC, zc, gbPitchR(zc), phiCg, VZ_STEEL_DK, lc, 0.97)
+        gbGear(d, v, sx, yO, zo, gbPitchR(zo), phiOg, VZ_STEEL, lo, 0.9)
+        vzText(d, sx, 246.0, hdNum(zc as f64, 0), 7.5, HD_CENTER, VZ_DIM, 1.0)
+        vzText(d, sx, 9.0, hdJoin("G", hdJoin(hdNum(gi as f64, 0), hdJoin(" ", hdNum(zo as f64, 0)))), 8.0, HD_CENTER, VZ_TEXT, 0.9)
+    }
+    # reverse: the pair and an idler off the line of centres, drawn with depth
+    let sxR: f64 = gbSx(v, gbAxPair(7))
+    let zrc: i32 = b.zc[6]
+    let zro: i32 = b.zo[6]
+    let rA: f64 = gbPitchR(zrc)
+    let rB: f64 = gbPitchR(zro)
+    let rI: f64 = gbPitchR(b.zIdler)
+    let d1: f64 = rA + rI
+    let d2: f64 = rB + rI
+    let yI: f64 = (d1 * d1 - d2 * d2 + a * a) / (2.0 * a)
+    let mut zI: f64 = 0.0
+    if d1 * d1 > yI * yI {
+        zI = sqrt(d1 * d1 - yI * yI)
+    }
+    let phiRc: f64 = phiCin + 7.0 * 0.9
+    let alphaAI: f64 = atan2(zI, yI)
+    let phiI: f64 = vzMeshPhase(phiRc, zrc, b.zIdler, alphaAI, alphaAI + VZ_PI)
+    let alphaIB: f64 = atan2(-zI, a - yI)
+    let phiRo: f64 = vzMeshPhase(phiI, b.zIdler, zro, alphaIB, alphaIB + VZ_PI)
+    let revOn: bool = gear == 7
+    gbGear(d, v, sxR, yC, zrc, rA, phiRc, VZ_STEEL_DK, if revOn { fCtr } else { 0.0 }, 0.97)
+    gbGear(d, v, sxR + zI * st, yC - yI, b.zIdler, rI, phiI, vzMix(VZ_STEEL, VZ_VIOLET, 0.5), if revOn { fCtr } else { 0.0 }, 0.9)
+    gbGear(d, v, sxR, yO, zro, rB, phiRo, VZ_STEEL, if revOn { fOut } else { 0.0 }, 0.9)
+    vzText(d, sxR, 9.0, hdJoin("GR ", hdNum(zro as f64, 0)), 8.0, HD_CENTER, VZ_TEXT, 0.9)
+    vzText(d, sxR, 246.0, hdJoin("R ", hdNum(zrc as f64, 0)), 7.5, HD_CENTER, VZ_DIM, 1.0)
+    vzText(d, sxR + zI * st + 16.0, yC - yI + rI + 9.0, "IDLER", 7.0, HD_CENTER, VZ_DIM, 1.0)
+    # synchronisers
+    for j in 0 to 4 step 1 {
+        let sl: f64 = vizSyncSlide(gear, v.fromGear, pending, v.shiftP, shifting, j)
+        let act: bool = (gear > 0 and gbSyncOf(gear) == j) or (shifting and ((pending > 0 and gbSyncOf(pending) == j) or (v.fromGear > 0 and gbSyncOf(v.fromGear) == j)))
+        gbSync(d, v, j, sl, if gear > 0 and gbSyncOf(gear) == j { fOut } else { 0.0 }, act)
+    }
+    # shift rail across the forks
+    hdColor(d, VZ_STEEL_DK, 1.0)
+    hdRect(d, gbSx(v, 150.0), yO - 47.0, gbSx(v, 445.0) - gbSx(v, 150.0), 2.0)
+    # torque labels on the shafts
+    vzText(d, 6.0, 26.0, "INPUT SHAFT", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 6.0, 37.0, hdJoin(hdNum(flow.tIn, 0), " N m"), 9.0, HD_LEFT, vzLoad(fIn), 1.0)
+    vzText(d, 6.0, 196.0, "COUNTERSHAFT", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 6.0, 207.0, hdJoin(hdNum(flow.tCtr, 0), " N m"), 9.0, HD_LEFT, vzLoad(fCtr), 1.0)
+    vzText(d, gbSx(v, 462.0) + 2.0, yO - 14.0, "OUTPUT", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, gbSx(v, 462.0) + 2.0, yO - 26.0, hdJoin(hdNum(flow.tOut, 0), " N m"), 9.0, HD_LEFT, vzLoad(fOut), 1.0)
+}
+
+# ---- final drive and differential, face on --------------------------------------------------------
+
+# The pinion and the ring gear with the carrier, the two spider gears and the two wheels. The ring
+# gear turns with the carrier at the mean speed of the wheels. The spider gears turn about their own
+# axis at half the difference of the wheel speeds. The wheels show their own speeds.
+function gbDiff(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>, flowTOut: f64) -> void {
+    let b: VizBox = v.box
+    let yO: f64 = GB_YO
+    let rpP: f64 = gbPitchR(b.zPinion)
+    let rpR: f64 = gbPitchR(b.zRing)
+    let cxR: f64 = 566.0
+    let cxP: f64 = cxR - rpR - rpP
+    let f: f64 = gbLoadF(flowTOut * b.fd)
+    let phiP: f64 = v.phiOut
+    let phiR: f64 = vzMeshPhase(phiP, b.zPinion, b.zRing, VZ_PI * 0.5, -VZ_PI * 0.5)
+    # prop shaft
+    gbShaft(d, gbSx(v, 452.0), cxP - 6.0, yO, 4.5, v.phiOut, vzMix(VZ_STEEL_DK, VZ_ORANGE, f), 1.0)
+    gbGearT(d, v, 1.0, cxP, yO, b.zPinion, rpP, phiP, VZ_STEEL, f, 0.97)
+    gbGearT(d, v, 1.0, cxR, yO, b.zRing, rpR, phiR, VZ_STEEL_DK, f, 0.9)
+    # carrier and spiders
+    hdColor(d, 0x161B23, 1.0)
+    hdCircle(d, cxR, yO, rpR - 4.5)
+    for i in 0 to 2 step 1 {
+        let a: f64 = (v.phiCar + (i as f64) * VZ_PI) * -1.0 + VZ_PI * 0.5
+        let sxp: f64 = cxR + 22.0 * sin(a)
+        let syp: f64 = yO - 22.0 * cos(a)
+        hdColor(d, VZ_STEEL, 1.0)
+        hdCircle(d, sxp, syp, 7.0)
+        let m: f64 = v.phiSpider * (if i == 0 { 1.0 } else { -1.0 })
+        hdColor(d, 0xE8ECF2, 0.9)
+        hdLine(d, sxp, syp, sxp + 6.0 * sin(m), syp - 6.0 * cos(m), 1.4, HD_CAP_ROUND)
+    }
+    hdColor(d, VZ_STEEL_DK, 1.0)
+    hdCircle(d, cxR, yO, 11.0)
+    hdColor(d, 0xE8ECF2, 0.9)
+    hdLine(d, cxR, yO, cxR + 9.0 * sin(v.phiCar), yO - 9.0 * cos(v.phiCar), 1.4, HD_CAP_ROUND)
+    vzText(d, cxP, yO + rpR + 12.0, hdJoin(hdJoin(hdNum(b.zPinion as f64, 0), " : "), hdNum(b.zRing as f64, 0)), 8.0, HD_CENTER, VZ_DIM, 1.0)
+    vzText(d, cxR, yO - rpR - 6.0, "FINAL DRIVE", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    # wheels and half shafts
+    let wy: f64 = 186.0
+    let lx: f64 = cxR - 34.0
+    let rx: f64 = cxR + 34.0
+    hdColor(d, VZ_STEEL_DK, 1.0)
+    hdLine(d, cxR - 6.0, yO + 12.0, lx, wy - 14.0, 2.0, HD_CAP_BUTT)
+    hdLine(d, cxR + 6.0, yO + 12.0, rx, wy - 14.0, 2.0, HD_CAP_BUTT)
+    gbWheel(d, lx, wy, v.phiL, vzLoad(gbLoadF(s.wheel_t_rl * 0.5)))
+    gbWheel(d, rx, wy, v.phiR, vzLoad(gbLoadF(s.wheel_t_rr * 0.5)))
+    let rl: f64 = s.wheel_w_rl * 9.549296585513721
+    let rr: f64 = s.wheel_w_rr * 9.549296585513721
+    vzText(d, lx, wy + 26.0, "L", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    vzTextB(d, lx, wy + 36.0, hdNum(rl, 0), 9.0, HD_CENTER, VZ_TEXT, 1.0)
+    vzText(d, rx, wy + 26.0, "R", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    vzTextB(d, rx, wy + 36.0, hdNum(rr, 0), 9.0, HD_CENTER, VZ_TEXT, 1.0)
+    vzText(d, cxR, wy + 52.0, hdJoin("DIFF ", hdJoin(hdNum(rl - rr, 1), " rpm")), 8.0, HD_CENTER, VZ_AMBER, 1.0)
+    # all wheel drive: the centre coupling on the way to the front axle
+    if s.front_share > 0.01 {
+        let fl: f64 = 0.5 * (s.wheel_w_fl + s.wheel_w_fr) * 9.549296585513721
+        let rm: f64 = 0.5 * (rl + rr)
+        let slipF: f64 = vzAbs(fl - rm) / 100.0
+        hdColor(d, vzMix(VZ_STEEL_DK, VZ_AMBER, hdMinF(slipF, 1.0)), 1.0)
+        hdRect(d, gbSx(v, 452.0) + 6.0, yO + 18.0, 6.0, 20.0)
+        hdColor(d, vzMix(VZ_STEEL, VZ_AMBER, hdMinF(slipF, 1.0)), 1.0)
+        hdRect(d, gbSx(v, 452.0) + 14.0, yO + 18.0, 6.0, 20.0)
+        vzText(d, gbSx(v, 452.0) + 4.0, yO + 50.0, "CENTRE COUPLING", 7.0, HD_LEFT, VZ_DIM, 1.0)
+        vzTextB(d, gbSx(v, 452.0) + 4.0, yO + 60.0, hdJoin(hdJoin("F ", hdNum(fl, 0)), hdJoin("  R ", hdNum(rm, 0))), 8.0, HD_LEFT, VZ_TEXT, 1.0)
+    }
+}
+
+function gbWheel(d: ptr<HudDisplay>, cx: f64, cy: f64, phi: f64, col: i32) -> void {
+    hdColor(d, 0x11151B, 1.0)
+    hdCircle(d, cx, cy, 15.0)
+    hdColor(d, col, 1.0)
+    hdArc(d, cx, cy, 13.5, 0.0, VZ_TAU, 2.0, HD_CAP_BUTT)
+    for i in 0 to 5 step 1 {
+        let a: f64 = phi + (i as f64) * VZ_TAU / 5.0
+        hdColor(d, VZ_STEEL, 0.9)
+        hdLine(d, cx, cy, cx + 12.0 * sin(a), cy - 12.0 * cos(a), 1.5, HD_CAP_BUTT)
+    }
+}
+
+# ---- electric drive ---------------------------------------------------------------------------------
+
+# A single reduction pair from the motor to the differential, with the motor drawn as a stator with
+# coil sectors and a rotor with magnets that turn at the motor speed.
+function gbElectric(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>) -> void {
+    let b: VizBox = v.box
+    let yO: f64 = 118.0
+    let cxM: f64 = 70.0
+    let mt: f64 = hdClampF(sqrt(vzAbs(s.engine_torque_nm) / 300.0), 0.0, 1.0)
+    # stator with 12 coil blocks, lit by the load
+    for i in 0 to 12 step 1 {
+        let a: f64 = (i as f64) * VZ_TAU / 12.0
+        let pulse: f64 = 0.5 + 0.5 * cos(2.0 * v.phiEng * 4.0 - a * 4.0 * 1.0)
+        hdColor(d, vzMix(VZ_STEEL_DK, VZ_CYAN, mt * pulse), 1.0)
+        hdArc(d, cxM, yO, 54.0, a - 0.2, a + 0.2, 10.0, HD_CAP_BUTT)
+    }
+    hdColor(d, 0x161B23, 1.0)
+    hdCircle(d, cxM, yO, 46.0)
+    # rotor with 8 magnets (4 pole pairs)
+    hdColor(d, VZ_STEEL_DK, 1.0)
+    hdCircle(d, cxM, yO, 38.0)
+    for i in 0 to 8 step 1 {
+        let a: f64 = v.phiEng + (i as f64) * VZ_TAU / 8.0
+        let north: bool = i % 2 == 0
+        hdColor(d, if north { VZ_RED } else { VZ_BLUE }, 0.95)
+        hdArc(d, cxM, yO, 33.0, a - 0.30, a + 0.30, 8.0, HD_CAP_BUTT)
+    }
+    hdColor(d, VZ_STEEL, 1.0)
+    hdCircle(d, cxM, yO, 12.0)
+    hdColor(d, 0xE8ECF2, 0.9)
+    hdLine(d, cxM, yO, cxM + 11.0 * sin(v.phiEng), yO - 11.0 * cos(v.phiEng), 1.6, HD_CAP_ROUND)
+    vzText(d, cxM, yO + 76.0, "TRACTION MOTOR", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    vzTextB(d, cxM, yO + 88.0, hdJoin(hdNum(s.rpm, 0), " rpm"), 9.0, HD_CENTER, VZ_TEXT, 1.0)
+    # reduction pair: motor pinion and carrier gear, one module chosen so the large gear is 56 points across
+    let mod: f64 = 56.0 * 2.0 / (b.zCin as f64)
+    let rp: f64 = (b.zIn as f64) * mod * 0.5
+    let rg: f64 = (b.zCin as f64) * mod * 0.5
+    let cxP: f64 = 210.0
+    let cxG: f64 = cxP + rp + rg
+    let f: f64 = gbLoadF(s.engine_torque_nm * b.ratioIn * 0.4)
+    let phiP: f64 = v.phiEng
+    let phiG: f64 = vzMeshPhase(phiP, b.zIn, b.zCin, VZ_PI * 0.5, -VZ_PI * 0.5)
+    hdColor(d, vzMix(VZ_STEEL_DK, VZ_ORANGE, gbLoadF(s.engine_torque_nm)), 1.0)
+    hdRect(d, cxM + 12.0, yO - 3.0, cxP - cxM - 12.0, 6.0)
+    gbGearT(d, v, 1.0, cxP, yO, b.zIn, rp * 1.0, phiP, VZ_STEEL, gbLoadF(s.engine_torque_nm), 0.97)
+    gbGearT(d, v, 1.0, cxG, yO, b.zCin, rg, phiG, VZ_STEEL_DK, f, 0.95)
+    vzText(d, cxP + 0.5 * (rp + rg), yO - rg - 8.0, hdJoin(hdJoin(hdNum(b.zIn as f64, 0), " : "), hdNum(b.zCin as f64, 0)), 8.0, HD_CENTER, VZ_TEXT, 0.9)
+    vzText(d, cxP + 0.5 * (rp + rg), yO - rg - 18.0, "SINGLE REDUCTION", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    vzTextB(d, cxP + 0.5 * (rp + rg), yO + rg + 14.0, hdJoin(hdNum(s.engine_torque_nm * b.ratioIn, 0), " N m"), 9.0, HD_CENTER, vzLoad(f), 1.0)
+    # carrier of the differential on the large gear, spiders, half shafts and wheels
+    hdColor(d, 0x161B23, 1.0)
+    hdCircle(d, cxG, yO, rg - 4.0)
+    for i in 0 to 2 step 1 {
+        let a: f64 = (v.phiCar + (i as f64) * VZ_PI) * -1.0 + VZ_PI * 0.5
+        let sxp: f64 = cxG + 17.0 * sin(a)
+        let syp: f64 = yO - 17.0 * cos(a)
+        hdColor(d, VZ_STEEL, 1.0)
+        hdCircle(d, sxp, syp, 6.0)
+        let m: f64 = v.phiSpider * (if i == 0 { 1.0 } else { -1.0 })
+        hdColor(d, 0xE8ECF2, 0.9)
+        hdLine(d, sxp, syp, sxp + 5.0 * sin(m), syp - 5.0 * cos(m), 1.3, HD_CAP_ROUND)
+    }
+    let wy: f64 = 212.0
+    let lx: f64 = cxG - 32.0
+    let rx: f64 = cxG + 32.0
+    hdColor(d, VZ_STEEL_DK, 1.0)
+    hdLine(d, cxG - 6.0, yO + 12.0, lx, wy - 14.0, 2.0, HD_CAP_BUTT)
+    hdLine(d, cxG + 6.0, yO + 12.0, rx, wy - 14.0, 2.0, HD_CAP_BUTT)
+    gbWheel(d, lx, wy, v.phiL, vzLoad(gbLoadF(s.wheel_t_rl * 0.5)))
+    gbWheel(d, rx, wy, v.phiR, vzLoad(gbLoadF(s.wheel_t_rr * 0.5)))
+    let rl: f64 = s.wheel_w_rl * 9.549296585513721
+    let rr: f64 = s.wheel_w_rr * 9.549296585513721
+    vzTextB(d, lx, wy + 28.0, hdNum(rl, 0), 9.0, HD_CENTER, VZ_TEXT, 1.0)
+    vzTextB(d, rx, wy + 28.0, hdNum(rr, 0), 9.0, HD_CENTER, VZ_TEXT, 1.0)
+    vzText(d, cxG, wy + 40.0, hdJoin("DIFF ", hdJoin(hdNum(rl - rr, 1), " rpm")), 8.0, HD_CENTER, VZ_AMBER, 1.0)
+}
+
+# ---- schematic -------------------------------------------------------------------------------------
+
+# A stick diagram: shafts as lines, gears as bars whose length is the pitch diameter. Bars of a meshing
+# pair touch. Tick marks on each bar move at the surface speed of the gear (the same tooth pitch on every
+# gear), so a meshing pair shows ticks moving together at the contact. Synchroniser rings are boxes on
+# the output shaft. The engaged path is coloured by the torque.
+function gbBar(d: ptr<HudDisplay>, x: f64, cy: f64, rp: f64, phi: f64, col: i32, alpha: f64) -> void {
+    hdColor(d, col, alpha)
+    hdRect(d, x - 3.0, cy - rp, 6.0, 2.0 * rp)
+    let pitch: f64 = VZ_PI * GB_M
+    let mut off: f64 = rp * phi
+    off = off - pitch * floor(off / pitch)
+    hdColor(d, 0xFFFFFF, 0.4 * alpha)
+    let mut y: f64 = cy - rp + off
+    while y < cy + rp - 0.5 {
+        hdRect(d, x - 3.0, y, 6.0, 1.0)
+        y = y + pitch
+    }
+}
+
+function gbSchematic(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>) -> void {
+    let b: VizBox = v.box
+    let gear: i32 = s.gear as i32
+    let pending: i32 = s.gear_pending as i32
+    let shifting: bool = s.shift_timer_s > 0.0
+    let yO: f64 = GB_YO + 4.0
+    let a: f64 = (b.sumTeeth as f64) * GB_M * 0.5
+    let yC: f64 = yO + a
+    let flow: VizFlow = vizTorqueFlow(b, gear, s.clutch_torque_nm, v.wIn)
+    let fIn: f64 = gbLoadF(flow.tIn)
+    let fCtr: f64 = gbLoadF(flow.tCtr)
+    let fOut: f64 = gbLoadF(flow.tOut)
+    let phiCin: f64 = vzMeshPhase(v.phiIn, b.zIn, b.zCin, VZ_PI, 0.0)
+    # shafts
+    let cIn: i32 = vzMix(VZ_STEEL_DK, VZ_ORANGE, fIn)
+    let cC: i32 = vzMix(VZ_STEEL_DK, VZ_ORANGE, fCtr)
+    let cO: i32 = vzMix(VZ_STEEL_DK, VZ_ORANGE, fOut)
+    hdColor(d, cIn, 1.0)
+    hdRect(d, 40.0, yO - 2.0, 70.0, 4.0)
+    hdColor(d, cO, 1.0)
+    hdRect(d, 118.0, yO - 2.0, 370.0, 4.0)
+    hdColor(d, cC, 1.0)
+    hdRect(d, 96.0, yC - 2.0, 360.0, 4.0)
+    # clutch: two plates
+    let gap: f64 = 2.0 + 8.0 * hdClampF(s.clutch_pedal, 0.0, 1.0)
+    gbBar(d, 26.0, yO, 30.0, v.phiEng, VZ_STEEL, 1.0)
+    gbBar(d, 30.0 + gap, yO, 26.0, v.phiIn, vzMix(VZ_STEEL, vzHeat(0.15 + 0.65 * v.heat), 0.3 + 0.7 * v.heat), 1.0)
+    vzText(d, 28.0, yO + 46.0, "CLUTCH", 7.5, HD_CENTER, VZ_DIM, 1.0)
+    # constant mesh pair
+    let xk: f64 = 96.0
+    gbBar(d, xk, yO, gbPitchR(b.zIn), v.phiIn, VZ_STEEL, 1.0)
+    gbBar(d, xk, yC, gbPitchR(b.zCin), phiCin, VZ_STEEL_DK, 1.0)
+    vzText(d, xk, yO - gbPitchR(b.zIn) - 4.0, hdNum(b.zIn as f64, 0), 7.5, HD_CENTER, VZ_DIM, 1.0)
+    for q in 0 to 7 step 1 {
+        let gi: i32 = q + 1
+        let k: i32 = q
+        let x: f64 = 8.0 + gbAxPair(gi) * 1.0
+        let zc: i32 = b.zc[k]
+        let zo: i32 = b.zo[k]
+        let engaged: bool = gi == gear
+        let phiCg: f64 = phiCin + (gi as f64) * 0.9
+        let phiOg: f64 = vzMeshPhase(phiCg, zc, zo, 0.0, VZ_PI)
+        gbBar(d, x - 3.5, yC, gbPitchR(zc), phiCg, vzMix(VZ_STEEL_DK, VZ_ORANGE, if engaged { fCtr } else { 0.0 }), 1.0)
+        gbBar(d, x + 3.5, yO, gbPitchR(zo), phiOg, vzMix(VZ_STEEL, VZ_ORANGE, if engaged { fOut } else { 0.0 }), 1.0)
+        let label: string = if gi == 7 { "R" } else { hdNum(gi as f64, 0) }
+        vzText(d, x, yO - gbPitchR(zo) - 4.0, hdJoin(label, hdJoin(" ", hdNum(zo as f64, 0))), 7.5, HD_CENTER, VZ_TEXT, 0.9)
+        vzText(d, x, yC + gbPitchR(zc) + 10.0, hdNum(zc as f64, 0), 7.5, HD_CENTER, VZ_DIM, 1.0)
+        if engaged {
+            hdColor(d, VZ_CYAN, 1.0)
+            hdCircle(d, x, yC - gbPitchR(zc), 2.6)
+        }
+    }
+    for j in 0 to 4 step 1 {
+        let sl: f64 = vizSyncSlide(gear, v.fromGear, pending, v.shiftP, shifting, j)
+        let x: f64 = 8.0 + gbSyncAx(j)
+        let act: bool = (gear > 0 and gbSyncOf(gear) == j) or (shifting and ((pending > 0 and gbSyncOf(pending) == j) or (v.fromGear > 0 and gbSyncOf(v.fromGear) == j)))
+        hdColor(d, vzMix(VZ_STEEL_DK, VZ_STEEL, 0.6), 1.0)
+        hdRect(d, x - 6.0, yO - 9.0, 12.0, 18.0)
+        hdColor(d, if act { VZ_CYAN } else { VZ_STEEL }, 1.0)
+        hdRect(d, x + sl * 9.0 - 7.0, yO - 13.0, 14.0, 26.0)
+        hdColor(d, 0x0D1117, 1.0)
+        hdRect(d, x + sl * 9.0 - 5.0, yO - 11.0, 10.0, 22.0)
+    }
+    vzText(d, 40.0, yO - 12.0, "INPUT", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 40.0, yO - 24.0, hdJoin(hdNum(flow.tIn, 0), " N m"), 9.0, HD_LEFT, vzLoad(fIn), 1.0)
+    vzText(d, 6.0, 196.0, "COUNTERSHAFT", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzTextB(d, 6.0, 207.0, hdJoin(hdNum(flow.tCtr, 0), " N m"), 9.0, HD_LEFT, vzLoad(fCtr), 1.0)
+    vzText(d, 486.0, yO - 12.0, "OUTPUT", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzTextB(d, 486.0, yO - 24.0, hdJoin(hdNum(flow.tOut, 0), " N m"), 9.0, HD_RIGHT, vzLoad(fOut), 1.0)
+    gbDiff(d, v, s, flow.tOut)
+}
+
+# ---- table and strip ---------------------------------------------------------------------------------
+
+function gbTable(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>, x: f64, y: f64) -> void {
+    let b: VizBox = v.box
+    let gear: i32 = s.gear as i32
+    let wProp: f64 = vizDrivenWheelSpeed(s) * b.fd
+    let outRpm: f64 = vzAbs(wProp) * 9.549296585513721
+    let c0: f64 = x
+    let c1: f64 = x + 58.0
+    let c2: f64 = x + 102.0
+    let c3: f64 = x + 148.0
+    let c4: f64 = x + 188.0
+    let c5: f64 = x + 232.0
+    let c6: f64 = x + 270.0
+    let hy: f64 = y + 9.0
+    vzText(d, c0, hy, "GEAR", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    vzText(d, c1, hy, "RATIO", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzText(d, c2, hy, "IN RPM", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzText(d, c3, hy, "OUT RPM", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzText(d, c4, hy, "T IN", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzText(d, c5, hy, "T OUT", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    vzText(d, c6, hy, "EFF", 7.5, HD_RIGHT, VZ_DIM, 1.0)
+    hdColor(d, VZ_EDGE, 1.0)
+    hdRect(d, x, y + 13.0, 272.0, 1.0)
+    let nrows: i32 = b.n + 1
+    if b.kind == 1 {
+        nrows = 1
+    }
+    for q in 0 to nrows step 1 {
+        let gi: i32 = q + 1
+        let ry: f64 = y + 26.0 + (q as f64) * 14.0
+        let act: bool = gi == gear
+        if act {
+            hdColor(d, VZ_ORANGE, 0.22)
+            hdRect(d, x - 3.0, ry - 10.0, 278.0, 13.0)
+        }
+        let r: f64 = vizBoxRatio(b, gi)
+        let tin: f64 = if act { s.clutch_torque_nm } else { s.engine_torque_nm }
+        let f: VizFlow = vizTorqueFlow(b, gi, tin, 100.0)
+        let label: string = if gi == b.n + 1 and b.kind == 0 { "R" } else { hdNum(gi as f64, 0) }
+        let col: i32 = if act { VZ_TEXT } else { VZ_DIM }
+        vzTextB(d, c0, ry, label, 8.5, HD_LEFT, col, 1.0)
+        vzText(d, c1, ry, hdNum(r, 2), 8.5, HD_RIGHT, col, 1.0)
+        vzText(d, c2, ry, hdNum(outRpm * r, 0), 8.5, HD_RIGHT, col, 1.0)
+        vzText(d, c3, ry, hdNum(outRpm, 0), 8.5, HD_RIGHT, col, 1.0)
+        vzText(d, c4, ry, hdNum(tin, 0), 8.5, HD_RIGHT, col, 1.0)
+        vzText(d, c5, ry, hdNum(f.tOut, 0), 8.5, HD_RIGHT, col, 1.0)
+        vzText(d, c6, ry, hdNum(b.eta, 3), 8.5, HD_RIGHT, col, 1.0)
+    }
+}
+
+function gbStrip(d: ptr<HudDisplay>, v: ptr<VizGearView>, s: ptr<VizState>, x: f64, y: f64, w: f64) -> void {
+    let shifting: bool = s.shift_timer_s > 0.0
+    # output torque bar
+    vzText(d, x, y + 8.0, "OUTPUT TORQUE", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    let tscale: f64 = if v.box.kind == 1 { 1500.0 } else { 600.0 }
+    let fo: f64 = hdClampF(vzAbs(v.tOutNow) / tscale, 0.0, 1.0)
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, x + 80.0, y + 1.0, w - 80.0, 9.0)
+    hdColor(d, if v.tOutNow < 0.0 { VZ_GREEN } else { vzLoad(fo) }, 1.0)
+    hdRect(d, x + 80.0, y + 1.0, (w - 80.0) * fo, 9.0)
+    if shifting {
+        vzTextB(d, x + 84.0, y + 8.5, "TORQUE INTERRUPTED", 7.5, HD_LEFT, VZ_AMBER, 1.0)
+    }
+    # shift bar and the fork travel
+    vzText(d, x, y + 24.0, "SHIFT", 7.5, HD_LEFT, VZ_DIM, 1.0)
+    hdColor(d, VZ_GRID, 1.0)
+    hdRect(d, x + 80.0, y + 17.0, w - 80.0, 9.0)
+    if shifting {
+        hdColor(d, VZ_AMBER, 1.0)
+        hdRect(d, x + 80.0, y + 17.0, (w - 80.0) * v.shiftP, 9.0)
+        hdColor(d, 0xFFFFFF, 0.9)
+        hdRect(d, x + 80.0 + (w - 80.0) * v.shiftP - 1.0, y + 15.0, 2.0, 13.0)
+    }
+    let fromG: i32 = v.fromGear
+    let toG: i32 = s.gear_pending as i32
+    if shifting {
+        let a: string = if fromG == 7 { "R" } else { hdNum(fromG as f64, 0) }
+        let bb: string = if toG == 7 { "R" } else { hdNum(toG as f64, 0) }
+        vzText(d, x + w - 4.0, y + 24.0, hdJoin(a, hdJoin(" > ", bb)), 8.0, HD_RIGHT, VZ_TEXT, 1.0)
+    }
+    # history of the output torque, the last 3 seconds
+    let hy: f64 = y + 36.0
+    let hh: f64 = 52.0
+    hdColor(d, 0x0A0D12, 0.6)
+    hdRect(d, x, hy, w, hh)
+    let n: i32 = VIZ_HIST_N
+    for i in 0 to n step 1 {
+        let idx: i32 = (v.histPos + i) % n
+        if v.histMark[idx] > 0.5 {
+            hdColor(d, VZ_AMBER, 0.22)
+            hdRect(d, x + w * (i as f64) / ((n - 1) as f64), hy, w / ((n - 1) as f64) + 0.3, hh)
+        }
+    }
+    let mut px: f64 = x
+    let mut py: f64 = hy + hh
+    hdColor(d, VZ_ORANGE, 1.0)
+    for i in 0 to n step 1 {
+        let idx: i32 = (v.histPos + i) % n
+        let fx: f64 = x + w * (i as f64) / ((n - 1) as f64)
+        let fy: f64 = hy + hh - hh * hdClampF(vzAbs(v.hist[idx]) / (tscale * 1.15), 0.0, 1.0) * 0.94 - 1.0
+        if i > 0 {
+            hdLine(d, px, py, fx, fy, 1.4, HD_CAP_BUTT)
+        }
+        px = fx
+        py = fy
+    }
+    vzText(d, x + 3.0, hy + 9.0, "BOX OUTPUT TORQUE, LAST 3 S", 7.0, HD_LEFT, VZ_DIM, 1.0)
+}
+
+# ---- entry point --------------------------------------------------------------------------------------
+
+# Animate the slide and draw the gearbox view. The view has its placement in px, py and k (see viz.ui).
+export function vizDrawGearbox(d: ptr<HudDisplay>, s: ptr<VizState>, v: ptr<VizGearView>) -> void {
+    if v.slide <= 0.002 {
+        return
+    }
+    let saveS: f64 = d.s
+    let saveOx: f64 = d.ox
+    let saveOy: f64 = d.oy
+    hdLayoutScale(d, v.k)
+    let ease: f64 = v.slide * v.slide * (3.0 - 2.0 * v.slide)
+    let ox: f64 = v.px - (1.0 - ease) * (v.w + 40.0)
+    hdOrigin(d, ox, v.py)
+    if v.noClip == 0 {
+        hdClip(d, 0.0, 0.0, v.w, VIZ_GB_H)
+    }
+    let b: VizBox = v.box
+    vzPanel(d, 0.0, 0.0, v.w, VIZ_GB_H, 0.86)
+    # title row
+    let title: string = if b.kind == 1 { "ELECTRIC DRIVE" } else { "GEARBOX" }
+    vzTextB(d, 14.0, 17.0, title, 9.5, HD_LEFT, VZ_TEXT, 1.0)
+    let gear: i32 = s.gear as i32
+    let mut gl: string = "N"
+    if b.kind == 1 {
+        gl = "D"
+    } elif gear == b.n + 1 {
+        gl = "R"
+    } elif gear > 0 {
+        gl = hdNum(gear as f64, 0)
+    }
+    vzTextB(d, 104.0, 17.0, gl, 11.0, HD_LEFT, VZ_ORANGE, 1.0)
+    let mode: string = if v.mode == VIZ_VIEW_CUTAWAY { "CUTAWAY" } else { "SCHEMATIC" }
+    vzText(d, 140.0, 17.0, hdJoin(mode, "   K switches view"), 8.0, HD_LEFT, VZ_DIM, 1.0)
+    let sl: string = if v.slow > 1.05 { hdJoin("SLOW MOTION 1:", hdNum(v.slow, 0)) } else { "REAL TIME" }
+    vzText(d, 620.0, 17.0, sl, 8.0, HD_RIGHT, VZ_DIM, 1.0)
+    hdColor(d, VZ_EDGE, 1.0)
+    hdRect(d, 10.0, 24.0, v.w - 20.0, 1.0)
+    # body
+    hdOrigin(d, ox + 10.0, v.py + 28.0)
+    if v.noClip == 0 {
+        hdClip(d, 0.0, 0.0, 626.0, 258.0)
+    }
+    if b.kind == 1 {
+        gbElectric(d, v, s)
+    } elif v.mode == VIZ_VIEW_CUTAWAY {
+        gbCutaway(d, v, s)
+        let f: VizFlow = vizTorqueFlow(b, gear, s.clutch_torque_nm, v.wIn)
+        gbDiff(d, v, s, f.tOut)
+    } else {
+        gbSchematic(d, v, s)
+    }
+    hdOrigin(d, ox, v.py)
+    if v.noClip == 0 {
+        hdClip(d, 0.0, 0.0, v.w, VIZ_GB_H)
+    }
+    if v.showTable != 0 {
+        gbTable(d, v, s, 644.0, 32.0)
+        gbStrip(d, v, s, 644.0, 168.0, 272.0)
+    }
+    hdClipReset(d)
+    hdOrigin(d, saveOx, saveOy)
+    d.s = saveS
+}

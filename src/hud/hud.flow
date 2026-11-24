@@ -1,0 +1,82 @@
+# @module hud.hud
+# The entry points of the HUD module.
+#
+#   let d: ptr<HudDisplay> = hud_display_new(pixels, width, height, scale)
+#   let t: ptr<HudTelemetry> = hudTelemetryNew()
+#   let c: ptr<HudConfig> = hudConfigNew()
+#   ... every frame:
+#   hudTelemetryReset(t); fill the fields you have; hud_draw(d, t, c)
+#
+# pixels is the RGB8 framebuffer that gfx_blit_rgb takes (width * height * 3 bytes), width and
+# height are in device pixels and scale is the display scale (2 on a Retina display). hud_draw draws
+# the HUD over whatever is in the buffer. It keeps its memory (needles, histories, fades) in the
+# display, so one display belongs to one HUD. docs/hud.md lists every telemetry field.
+
+import hud.draw { HudDisplay, hdNew, hdFree, hdResize, hdLayoutScale, hdBrightness, hdOpacity, hdOrigin, hdClipReset, hdMinF, hdMaxF, hdClampF }
+import hud.state { HudState, hudStateNew, hudStateOf }
+import hud.config { HudConfig, HUD_LAYOUT_COCKPIT, HUD_LAYOUT_CHASE, HUD_LAYOUT_RACE, HUD_LAYOUT_TELEMETRY, HUD_LAYOUT_DEBUG }
+import hud.telemetry { HudTelemetry }
+import hud.theme { hudThemeApply }
+import hud.update { hudUpdate }
+import hud.layouts { hudLayoutCockpit, hudLayoutChase, hudLayoutRace, hudLayoutTelemetry, hudLayoutDebug }
+
+extern {
+    function clock_gettime_nsec_np(clk: i32) -> i64
+}
+
+# A display over an RGB8 framebuffer with a new HUD state attached.
+export function hud_display_new(pixels: ptr<u8>, width: i32, height: i32, scale: f64) -> ptr<HudDisplay> {
+    let d: ptr<HudDisplay> = hdNew(pixels, width, height, scale)
+    d.user = hudStateNew() as ptr<void>
+    return d
+}
+
+# Point the display at a framebuffer of another size or scale, for example after a window resize.
+export function hud_display_resize(d: ptr<HudDisplay>, pixels: ptr<u8>, width: i32, height: i32, scale: f64) -> void {
+    hdResize(d, pixels, width, height, scale)
+}
+
+# The layout factor: the display in points compared with the 1440 x 900 design, never below 0.6.
+export function hud_layout_factor(d: ptr<HudDisplay>, c: ptr<HudConfig>) -> f64 {
+    let wp: f64 = (d.w as f64) / d.scale
+    let hp: f64 = (d.h as f64) / d.scale
+    let k: f64 = hdMinF(wp / 1440.0, hp / 900.0)
+    return hdClampF(k, 0.6, 4.0) * c.ui_scale
+}
+
+# Draw the HUD for one frame.
+export function hud_draw(d: ptr<HudDisplay>, t: ptr<HudTelemetry>, c: ptr<HudConfig>) -> void {
+    let s: ptr<HudState> = hudStateOf(d)
+    let t0: i64 = clock_gettime_nsec_np(8)
+    hudThemeApply(s, c, t)
+    hudUpdate(d, s, c, t)
+    if c.visible != 0 {
+        hdClipReset(d)
+        hdOrigin(d, 0.0, 0.0)
+        hdLayoutScale(d, hud_layout_factor(d, c))
+        hdBrightness(d, s.bright)
+        s.baseOpacity = c.opacity
+        hdOpacity(d, c.opacity)
+        if c.layout == HUD_LAYOUT_COCKPIT {
+            hudLayoutCockpit(d, s, c, t)
+        } elif c.layout == HUD_LAYOUT_CHASE {
+            hudLayoutChase(d, s, c, t)
+        } elif c.layout == HUD_LAYOUT_RACE {
+            hudLayoutRace(d, s, c, t)
+        } elif c.layout == HUD_LAYOUT_TELEMETRY {
+            hudLayoutTelemetry(d, s, c, t)
+        } else {
+            hudLayoutDebug(d, s, c, t)
+        }
+        hdOpacity(d, 1.0)
+        hdBrightness(d, 1.0)
+        hdOrigin(d, 0.0, 0.0)
+    }
+    let ms: f64 = ((clock_gettime_nsec_np(8) - t0) as f64) / 1000000.0
+    s.hudMs = ms
+    if s.frames <= 1 {
+        s.hudMsSmooth = ms
+    } else {
+        s.hudMsSmooth = s.hudMsSmooth * 0.95 + ms * 0.05
+    }
+}

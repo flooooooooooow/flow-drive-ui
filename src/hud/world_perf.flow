@@ -1,0 +1,475 @@
+# @module hud.world_perf
+# The frame counter and performance overlay. The maths is plain: a ring of the last 120 frame times, a
+# smoothed frame rate, the 1 percent low and the CPU time of each stage. The drawing is one function,
+# wpfDraw, which any program with a Gfx window can call. F toggles it in the world example.
+#
+# Frame rate. The smoothed rate is 1000 divided by an exponential mean of the frame time with weight 0.1
+# per frame, so it settles in about 20 frames. The 1 percent low is 1000 divided by the mean of the
+# slowest frames in the window, as many as 1 percent of the window rounded up (two of 120). That is the
+# usual measure of stutter, which a mean hides.
+#
+# Stages are given in milliseconds by the caller: the simulation, streaming and scene build, raster, post,
+# present, FX frame begin and remaining FX frame end. Text is drawn with gfx_text_ex at
+# pixel sizes multiplied by the display scale, so on a Retina framebuffer each glyph is drawn at the pixel
+# size of the screen.
+
+import "stdlib/gfx.flow"
+import hud.world_helpers { whNum, whRgb, whPair }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const WPF_WINDOW: i32 = 120
+export const WPF_STAGES: i32 = 7
+
+let mut wpf_ring: ptr<f64> = null
+let mut wpf_n: i32 = 0
+let mut wpf_head: i32 = 0
+let mut wpf_ema: f64 = 0.0
+let mut wpf_stage: array<f64, 7> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let mut wpf_stageEma: array<f64, 7> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+export const WPF_DETAILS: i32 = 44
+let mut wpf_detailEma: array<f64, 44> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let mut wpf_detailLast: array<f64, 44> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let mut wpf_worstDetails: array<f64, 44> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let mut wpf_worstFrame: f64 = 0.0
+let mut wpf_detailNames: array<string, 44> = ["SIMULATION", "SETUP + MIRRORS", "FX BEGIN", "WORLD FRAME SETUP", "ATMOSPHERE + SKY", "TERRAIN STREAM", "OBJECT VISIBILITY + GEN", "SEA MESH", "NEAR ROAD DETAIL", "FAR ROAD RIBBON", "ROAD ASSEMBLY", "CAR + FX DRAW QUEUE", "RASTER TRANSFORM", "RASTER DRAW", "METAL INPUT UPLOAD", "METAL COMMAND ENCODE", "GPU EXECUTION", "GPU WAIT", "GPU READBACK", "SCENE EFFECTS", "PARTICLES", "COCKPIT", "POST PROCESS", "RESOLVE", "FX FRAME OVERHEAD", "WORLD HUD / PAUSE", "RGB FRAME BLIT", "WINDOW OVERLAY", "FRAME REMAINDER", "PRESENT", "FRAME PACING WAIT", "EVENT PUMP", "FX CAMERA + LIGHTS", "SHADOW MAP CLEAR", "TERRAIN SHADOW UPDATE", "SHADOW CASTERS", "PRESENT UPLOAD", "SCENE EFFECT PREPARE", "SCENE EFFECT PIXELS", "CAR GEOMETRY", "CAR BINNING", "CAR SHADOW QUEUE", "HAZE GPU TOTAL", "METAL WATER CPU"]
+let mut wpf_scratch: ptr<f64> = null
+let mut wpf_mode: i32 = 1
+let mut wpf_total: i64 = 0
+# scene facts for the panel
+let mut wpf_iw: i32 = 0
+let mut wpf_ih: i32 = 0
+let mut wpf_ow: i32 = 0
+let mut wpf_oh: i32 = 0
+let mut wpf_drawKm: f64 = 0.0
+let mut wpf_tris: i32 = 0
+let mut wpf_inst: i32 = 0
+let mut wpf_chunks: i32 = 0
+let mut wpf_chunkSlots: i32 = 0
+let mut wpf_chunkDrawn: i32 = 0
+let mut wpf_quality: f64 = 1.0
+
+# UI smoothing is separate from the raw frame ring. A low display gain keeps small timing
+# variations from making the FPS label and pipeline bars shimmer while preserving real spikes
+# in the frame graph and 1% low calculation.
+const WPF_DISPLAY_GAIN: f64 = 0.02
+
+function wpfInit() -> void {
+    if wpf_ring == null {
+        wpf_ring = calloc(WPF_WINDOW as i64, 8) as ptr<f64>
+        wpf_scratch = calloc(WPF_WINDOW as i64, 8) as ptr<f64>
+    }
+}
+
+# Forgets every sample.
+export function wpfReset() -> void {
+    wpfInit()
+    wpf_n = 0
+    wpf_head = 0
+    wpf_ema = 0.0
+    wpf_total = 0
+    for s in 0 to WPF_STAGES {
+        wpf_stage[s] = 0.0
+        wpf_stageEma[s] = 0.0
+    }
+    for s in 0 to WPF_DETAILS {
+        wpf_detailEma[s] = 0.0
+        wpf_detailLast[s] = 0.0
+        wpf_worstDetails[s] = 0.0
+    }
+    wpf_worstFrame = 0.0
+}
+
+# Adds the time of a frame in milliseconds.
+export function wpfPush(ms: f64) -> void {
+    wpfInit()
+    wpf_ring[wpf_head] = ms
+    wpf_head = (wpf_head + 1) % WPF_WINDOW
+    if wpf_n < WPF_WINDOW {
+        wpf_n = wpf_n + 1
+    }
+    if wpf_total == 0 {
+        wpf_ema = ms
+    } else {
+        wpf_ema = wpf_ema + (ms - wpf_ema) * WPF_DISPLAY_GAIN
+    }
+    wpf_total = wpf_total + 1
+}
+
+# Sets the CPU time of one stage of the last frame: 0 simulation, 1 streaming and scene build,
+# 2 raster, 3 post, 4 present. It is smoothed with the same weight as the frame time.
+export function wpfStage(stage: i32, ms: f64) -> void {
+    wpf_stage[stage] = ms
+    if wpf_total <= 1 {
+        wpf_stageEma[stage] = ms
+    } else {
+        wpf_stageEma[stage] = wpf_stageEma[stage] + (ms - wpf_stageEma[stage]) * WPF_DISPLAY_GAIN
+    }
+}
+
+export function wpfStageMs(stage: i32) -> f64 {
+    return wpf_stageEma[stage]
+}
+
+# Adds one stage to the detailed frame pipeline. Values are wall time in milliseconds.
+export function wpfDetail(stage: i32, ms: f64) -> void {
+    if stage < 0 or stage >= WPF_DETAILS {
+        return
+    }
+    wpf_detailLast[stage] = ms
+    if wpf_total <= 1 {
+        wpf_detailEma[stage] = ms
+    } else {
+        wpf_detailEma[stage] = wpf_detailEma[stage] + (ms - wpf_detailEma[stage]) * WPF_DISPLAY_GAIN
+    }
+}
+
+export function wpfDetailMs(stage: i32) -> f64 {
+    if stage < 0 or stage >= WPF_DETAILS {
+        return 0.0
+    }
+    return wpf_detailEma[stage]
+}
+
+# Captures raw profiler stages for the largest recorded frame, for replay diagnosis.
+export function wpfRecordWorstFrame() -> void {
+    if wpf_n == 0 {
+        return
+    }
+    let latest: i32 = (wpf_head - 1 + 2 * WPF_WINDOW) % WPF_WINDOW
+    let frameMs: f64 = wpf_ring[latest]
+    if frameMs <= wpf_worstFrame {
+        return
+    }
+    wpf_worstFrame = frameMs
+    for i in 0 to WPF_DETAILS {
+        wpf_worstDetails[i] = wpf_detailLast[i]
+    }
+}
+
+export function wpfWorstFrameMs() -> f64 {
+    return wpf_worstFrame
+}
+
+export function wpfWorstDetailMs(stage: i32) -> f64 {
+    if stage < 0 or stage >= WPF_DETAILS {
+        return 0.0
+    }
+    return wpf_worstDetails[stage]
+}
+
+export function wpfDetailName(stage: i32) -> string {
+    if stage < 0 or stage >= WPF_DETAILS {
+        return "UNKNOWN"
+    }
+    return wpf_detailNames[stage]
+}
+
+export function wpfCount() -> i32 {
+    return wpf_n
+}
+
+# The frame rate from the smoothed frame time.
+export function wpfFps() -> f64 {
+    if wpf_ema <= 0.0 {
+        return 0.0
+    }
+    return 1000.0 / wpf_ema
+}
+
+export function wpfSmoothedMs() -> f64 {
+    return wpf_ema
+}
+
+# The i-th newest sample, 0 being the last frame.
+export function wpfSample(i: i32) -> f64 {
+    if i < 0 or i >= wpf_n {
+        return 0.0
+    }
+    let k: i32 = (wpf_head - 1 - i + 2 * WPF_WINDOW) % WPF_WINDOW
+    return wpf_ring[k]
+}
+
+export function wpfMeanMs() -> f64 {
+    if wpf_n == 0 {
+        return 0.0
+    }
+    let mut s: f64 = 0.0
+    for i in 0 to wpf_n {
+        s = s + wpf_ring[i]
+    }
+    return s / (wpf_n as f64)
+}
+
+export function wpfMaxMs() -> f64 {
+    let mut m: f64 = 0.0
+    for i in 0 to wpf_n {
+        if wpf_ring[i] > m {
+            m = wpf_ring[i]
+        }
+    }
+    return m
+}
+
+export function wpfMinMs() -> f64 {
+    if wpf_n == 0 {
+        return 0.0
+    }
+    let mut m: f64 = 1.0e30
+    for i in 0 to wpf_n {
+        if wpf_ring[i] < m {
+            m = wpf_ring[i]
+        }
+    }
+    return m
+}
+
+# Standard deviation of the frame time over the window.
+export function wpfJitterMs() -> f64 {
+    if wpf_n < 2 {
+        return 0.0
+    }
+    let mean: f64 = wpfMeanMs()
+    let mut s: f64 = 0.0
+    for i in 0 to wpf_n {
+        let d: f64 = wpf_ring[i] - mean
+        s = s + d * d
+    }
+    return sqrt(s / (wpf_n as f64))
+}
+
+# Mean of the slowest 1 percent of the window (at least one frame), in milliseconds.
+export function wpfLow1Ms() -> f64 {
+    if wpf_n == 0 {
+        return 0.0
+    }
+    let m: i32 = (wpf_n + 99) / 100
+    for i in 0 to wpf_n {
+        wpf_scratch[i] = wpf_ring[i]
+    }
+    # selection of the m largest by repeated maxima, m is 2 for a full window
+    let mut sum: f64 = 0.0
+    for k in 0 to m {
+        let mut bi: i32 = 0
+        for i in 1 to wpf_n {
+            if wpf_scratch[i] > wpf_scratch[bi] {
+                bi = i
+            }
+        }
+        sum = sum + wpf_scratch[bi]
+        wpf_scratch[bi] = -1.0
+    }
+    return sum / (m as f64)
+}
+
+# The 1 percent low as a frame rate.
+export function wpfLow1Fps() -> f64 {
+    let ms: f64 = wpfLow1Ms()
+    if ms <= 0.0 {
+        return 0.0
+    }
+    return 1000.0 / ms
+}
+
+export function wpfToggle() -> void {
+    wpf_mode = (wpf_mode + 1) % 3
+}
+
+export function wpfVisible() -> bool {
+    return wpf_mode != 0
+}
+
+export function wpfWidth(k: f64) -> i32 {
+    if wpf_mode == 2 {
+        return ((390.0 * k) + 0.5) as i32
+    }
+    return ((256.0 * k) + 0.5) as i32
+}
+
+export function wpfFitScale(k: f64, maxW: i32, maxH: i32) -> f64 {
+    let mut fit: f64 = k
+    let baseW: f64 = if wpf_mode == 2 { 390.0 } else { 256.0 }
+    # The flow panel has 44 stage rows. Include every row and connector when fitting it.
+    let baseH: f64 = if wpf_mode == 2 { 1300.0 } else { 288.0 }
+    let byW: f64 = (maxW as f64) / baseW
+    let byH: f64 = (maxH as f64) / baseH
+    if byW < fit { fit = byW }
+    if byH < fit { fit = byH }
+    if fit < 0.55 { fit = 0.55 }
+    return fit
+}
+
+# Keep the profiler readable while spending less frame time on its drawing.
+export function wpfRefreshStride() -> i32 {
+    return if wpf_mode == 0 { 4 } else { 8 }
+}
+
+export function wpfSetVisible(v: bool) -> void {
+    wpf_mode = if v { 1 } else { 0 }
+}
+
+# B opens the full frame flow directly. F remains the mode cycle for the compact graph.
+export function wpfToggleFlow() -> void {
+    wpf_mode = if wpf_mode == 2 { 0 } else { 2 }
+}
+
+function wpfDrawFlow(g: Gfx, x: i32, y: i32, k: f64) -> i32 {
+    let pad: i32 = ((10.0 * k) + 0.5) as i32
+    let sz: i32 = ((11.0 * k) + 0.5) as i32
+    let head: i32 = ((19.0 * k) + 0.5) as i32
+    let width: i32 = ((390.0 * k) + 0.5) as i32
+    let rowH: i32 = ((25.0 * k) + 0.5) as i32
+    let gap: i32 = ((8.0 * k) + 0.5) as i32
+    let arrowH: i32 = ((3.0 * k) + 0.5) as i32
+    let totalH: i32 = pad * 2 + head + rowH * WPF_DETAILS + arrowH * (WPF_DETAILS - 1) + gap * 2
+    let names: array<string, 44> = ["SIMULATION", "SETUP + MIRRORS", "FX BEGIN", "WORLD FRAME SETUP", "ATMOSPHERE + SKY", "TERRAIN STREAM", "OBJECT VISIBILITY + GEN", "SEA MESH", "NEAR ROAD DETAIL", "FAR ROAD RIBBON", "ROAD ASSEMBLY", "CAR + FX DRAW QUEUE", "RASTER TRANSFORM", "RASTER DRAW", "METAL INPUT UPLOAD", "METAL COMMAND ENCODE", "GPU EXECUTION", "GPU WAIT", "GPU READBACK", "SCENE EFFECTS", "PARTICLES", "COCKPIT", "POST PROCESS", "RESOLVE", "FX FRAME OVERHEAD", "WORLD HUD / PAUSE", "RGB FRAME BLIT", "WINDOW OVERLAY", "FRAME REMAINDER", "PRESENT", "FRAME PACING WAIT", "EVENT PUMP", "FX CAMERA + LIGHTS", "SHADOW MAP CLEAR", "TERRAIN SHADOW UPDATE", "SHADOW CASTERS", "PRESENT UPLOAD", "SCENE EFFECT PREPARE", "SCENE EFFECT PIXELS", "CAR GEOMETRY", "CAR BINNING", "CAR SHADOW QUEUE", "HAZE GPU TOTAL", "METAL WATER CPU"]
+    let lc: i32 = whRgb(155, 166, 185)
+    let white: i32 = whRgb(240, 244, 250)
+    let green: i32 = whRgb(73, 194, 139)
+    gfx_fill_rect(g, x, y, width, totalH, 10, 14, 22)
+    gfx_text_ex(g, x + pad, y + pad + head, "FRAME PIPELINE", head, white, TEXT_BOLD)
+    let fps: f64 = wpfFps()
+    let budget: string = "120 FPS BUDGET 8.33 MS"
+    gfx_text_ex(g, x + pad, y + pad + head + ((20.0 * k) as i32), budget, sz, lc, TEXT_MEDIUM)
+    gfx_text_ex(g, x + width - ((75.0 * k) as i32), y + pad + head + ((20.0 * k) as i32), "F CYCLE", sz, lc, TEXT_MEDIUM)
+    gfx_text_ex(g, x + width - ((79.0 * k) as i32), y + pad + head, whNum(fps, 1), sz, green, TEXT_BOLD | TEXT_TABULAR)
+    gfx_text_ex(g, x + width - ((43.0 * k) as i32), y + pad + head, "FPS", sz, green, TEXT_MEDIUM)
+    let mut yy: i32 = y + pad * 2 + head + ((27.0 * k) as i32)
+    let barX: i32 = x + pad + ((192.0 * k) as i32)
+    let barW: i32 = width - (barX - x) - pad - ((47.0 * k) as i32)
+    # One shared track replaces a background rectangle for every row.
+    let barY: i32 = yy + ((11.0 * k) as i32)
+    let barH: i32 = (WPF_DETAILS - 1) * (rowH + arrowH) + ((8.0 * k) as i32)
+    gfx_fill_rect(g, barX, barY, barW, barH, 32, 42, 55)
+    for i in 0 to WPF_DETAILS {
+        let rowY: i32 = yy
+        let value: f64 = wpf_detailEma[i]
+        let mut fill: i32 = ((value / 8.33) * (barW as f64)) as i32
+        if fill > barW {
+            fill = barW
+        }
+        if fill < 1 and value > 0.0 {
+            fill = 1
+        }
+        let mut cr: i32 = 73
+        let mut cg: i32 = 194
+        let mut cb: i32 = 139
+        if value >= 2.5 {
+            cr = 247
+            cg = 177
+            cb = 74
+        }
+        gfx_text_ex(g, x + pad + ((7.0 * k) as i32), rowY + ((21.0 * k) as i32), names[i], sz, lc, TEXT_MEDIUM)
+        gfx_fill_rect(g, barX, rowY + ((11.0 * k) as i32), fill, ((8.0 * k) as i32), cr, cg, cb)
+        gfx_text_ex(g, x + width - pad - ((43.0 * k) as i32), rowY + ((21.0 * k) as i32), whNum(value, 1), sz, white, TEXT_BOLD | TEXT_TABULAR)
+        yy = yy + rowH
+        if i < WPF_DETAILS - 1 {
+            yy = yy + arrowH
+        }
+    }
+    return totalH
+}
+
+# What the panel says about the scene: the internal and the output size in pixels, the draw distance in
+# km, the triangles and instances drawn, the chunks resident, in the pool and drawn, and the quality scale
+# (1 is full).
+export function wpfSetScene(iw: i32, ih: i32, ow: i32, oh: i32, drawKm: f64, tris: i32, inst: i32, chunksResident: i32, chunkSlots: i32, chunksDrawn: i32, quality: f64) -> void {
+    wpf_iw = iw
+    wpf_ih = ih
+    wpf_ow = ow
+    wpf_oh = oh
+    wpf_drawKm = drawKm
+    wpf_tris = tris
+    wpf_inst = inst
+    wpf_chunks = chunksResident
+    wpf_chunkSlots = chunkSlots
+    wpf_chunkDrawn = chunksDrawn
+    wpf_quality = quality
+}
+
+# Draws the overlay with its top left corner at (x, y). k is the display scale (2 on a Retina panel), so
+# a size of 12 is 24 pixels there. Returns the height used in pixels.
+export function wpfDraw(g: Gfx, x: i32, y: i32, k: f64) -> i32 {
+    if wpf_mode == 0 {
+        return 0
+    }
+    if wpf_mode == 2 {
+        return wpfDrawFlow(g, x, y, k)
+    }
+    let pad: i32 = ((8.0 * k) + 0.5) as i32
+    let sz: i32 = ((12.0 * k) + 0.5) as i32
+    let big: i32 = ((26.0 * k) + 0.5) as i32
+    let step: i32 = sz + sz / 3
+    let barW: i32 = ((2.0 * k) + 0.5) as i32
+    let graphH: i32 = ((46.0 * k) + 0.5) as i32
+    let gw: i32 = barW * WPF_WINDOW
+    let pw: i32 = gw + pad * 2
+    let rows: i32 = 12
+    let ph: i32 = pad * 3 + big + graphH + step * rows
+    gfx_fill_rect(g, x, y, pw, ph, 10, 13, 20)
+    let lc: i32 = whRgb(150, 158, 176)
+    let vc: i32 = whRgb(238, 241, 248)
+    let fps: f64 = wpfFps()
+    let fc: i32 = whRgb(110, 224, 130)
+    let w1: i32 = gfx_text_ex(g, x + pad, y + pad + big, whNum(fps, 0), big, fc, TEXT_BOLD | TEXT_TABULAR)
+    gfx_text_ex(g, x + pad + w1 + sz / 2, y + pad + big, "FPS", sz, lc, TEXT_MEDIUM)
+    let lx: i32 = x + pad + w1 + sz * 4
+    whPair(g, lx, y + pad + sz, "1% LOW", whNum(wpfLow1Fps(), 0), sz, lc, vc)
+    whPair(g, lx, y + pad + sz + step, "FRAME MS", whNum(wpfSmoothedMs(), 1), sz, lc, vc)
+    # The frame time graph: one bar per frame, the newest at the right, scaled to 0 to 33.3 ms.
+    let gy: i32 = y + pad * 2 + big + sz / 2
+    gfx_fill_rect(g, x + pad, gy, gw, graphH, 20, 25, 36)
+    for i in 0 to wpf_n {
+        let ms: f64 = wpfSample(i)
+        let mut h: i32 = ((ms / 33.3) * (graphH as f64)) as i32
+        if h > graphH {
+            h = graphH
+        }
+        if h < 1 {
+            h = 1
+        }
+        let bx: i32 = x + pad + gw - (i + 1) * barW
+        let mut r: i32 = 90
+        let mut gg: i32 = 210
+        let mut b: i32 = 120
+        if ms > 8.33 {
+            r = 236
+            gg = 190
+            b = 80
+        }
+        if ms > 16.67 {
+            r = 238
+            gg = 96
+            b = 88
+        }
+        gfx_fill_rect(g, bx, gy + graphH - h, barW, h, r, gg, b)
+    }
+    # The 120 FPS frame budget line.
+    let l120: i32 = gy + graphH - ((8.33 / 33.3) * (graphH as f64)) as i32
+    gfx_fill_rect(g, x + pad, l120, gw, 1, 70, 80, 100)
+    let mut ty: i32 = gy + graphH + sz + pad / 2
+    whPair(g, x + pad, ty, "STAGE MS", "", sz, lc, vc)
+    let names: array<string, 7> = ["SIM", "STREAM", "RASTER", "POST", "PRESENT", "FX BEGIN", "FX OTHER"]
+    for s in 0 to WPF_STAGES {
+        if (s % 2) == 0 {
+            ty = ty + step
+        }
+        let col: i32 = x + pad + (s % 2) * (gw / 2)
+        whPair(g, col, ty, names[s], whNum(wpf_stageEma[s], 1), sz, lc, vc)
+    }
+    ty = ty + step
+    whPair(g, x + pad, ty, "RES", whNum(wpf_iw as f64, 0), sz, lc, vc)
+    whPair(g, x + pad + gw / 2, ty, "OUT", whNum(wpf_ow as f64, 0), sz, lc, vc)
+    ty = ty + step
+    whPair(g, x + pad, ty, "DRAW KM", whNum(wpf_drawKm, 1), sz, lc, vc)
+    whPair(g, x + pad + gw / 2, ty, "QUALITY", whNum(wpf_quality, 2), sz, lc, vc)
+    ty = ty + step
+    whPair(g, x + pad, ty, "TRIS", whNum(wpf_tris as f64, 0), sz, lc, vc)
+    whPair(g, x + pad + gw / 2, ty, "INSTANCES", whNum(wpf_inst as f64, 0), sz, lc, vc)
+    ty = ty + step
+    whPair(g, x + pad, ty, "CHUNKS", whNum(wpf_chunkDrawn as f64, 0), sz, lc, vc)
+    whPair(g, x + pad + gw / 2, ty, "POOL", whNum((wpf_chunks as f64) * 100.0 / ((wpf_chunkSlots + 1) as f64), 0), sz, lc, vc)
+    return ph
+}

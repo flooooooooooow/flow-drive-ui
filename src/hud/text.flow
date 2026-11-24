@@ -1,0 +1,550 @@
+# @module hud.text
+# Scalable text. The glyphs are outlines (DejaVu Sans and DejaVu Sans Bold, see FONT_LICENSE.txt),
+# rasterised with exact area coverage at the pixel size of the display and cached per display, so
+# every size is drawn from the outline and nothing is stretched. The pen position is snapped to
+# a quarter of a pixel and the baseline to a whole pixel.
+#
+# Characters 32 to 126 are available. The tilde draws the degree sign. Digits have equal advance.
+# Names carry an hd prefix.
+
+import hud.draw { HudDisplay, hdBlendPx, hdAccLine, hdClampF, hdMinI, hdMaxI, hdMinF, hdMaxF, hdRoundI, HD_GC_SLOTS, HD_GC_POOL, hdGlyphCacheClear }
+import hud.fontdata { hfDataRegular, hfDataBold }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function memset(p: ptr<void>, v: i32, n: i64) -> ptr<void>
+}
+
+export const HD_FACE_REGULAR: i32 = 0
+export const HD_FACE_BOLD: i32 = 1
+
+export const HD_LEFT: i32 = 0
+export const HD_CENTER: i32 = 1
+export const HD_RIGHT: i32 = 2
+export const HD_BASE: i32 = 0
+export const HD_MID: i32 = 4
+export const HD_TOP: i32 = 8
+
+const HF_GLYPHS: i32 = 96
+const HF_EM: f64 = 2048.0
+const HF_CAP: f64 = 1493.0
+const HF_OFFSET: i32 = 768
+
+# Parsed outlines for both faces. Glyph g of face f is at index f * HF_GLYPHS + g.
+let mut hf_ready: bool = false
+let mut hf_adv: ptr<i32> = null
+let mut hf_cStart: ptr<i32> = null
+let mut hf_cCount: ptr<i32> = null
+let mut hf_cLen: ptr<i32> = null
+let mut hf_cPt: ptr<i32> = null
+let mut hf_x: ptr<i32> = null
+let mut hf_y: ptr<i32> = null
+let mut hf_digit: ptr<i32> = null
+
+function hfDecode(c: i32) -> i32 {
+    if c >= 65 and c <= 90 {
+        return c - 65
+    }
+    if c >= 97 and c <= 122 {
+        return c - 97 + 26
+    }
+    if c >= 48 and c <= 57 {
+        return c - 48 + 52
+    }
+    if c == 43 {
+        return 62
+    }
+    return 63
+}
+
+function hfLen(b: ptr<u8>) -> i32 {
+    let mut n: i32 = 0
+    while b[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+function hfParse(face: i32, data: string, gi: ptr<i32>, ci: ptr<i32>, pi: ptr<i32>) -> void {
+    let b: ptr<u8> = data as ptr<u8>
+    let n: i32 = hfLen(b)
+    let mut i: i32 = 0
+    let mut g: i32 = 0
+    while i < n and g < HF_GLYPHS {
+        let gx: i32 = face * HF_GLYPHS + g
+        hf_adv[gx] = hfDecode(b[i] as i32) * 64 + hfDecode(b[i + 1] as i32)
+        let nc: i32 = hfDecode(b[i + 2] as i32)
+        i = i + 3
+        hf_cStart[gx] = ci[0]
+        hf_cCount[gx] = nc
+        for k in 0 to nc step 1 {
+            let np: i32 = hfDecode(b[i] as i32) * 64 + hfDecode(b[i + 1] as i32)
+            i = i + 2
+            hf_cLen[ci[0]] = np
+            hf_cPt[ci[0]] = pi[0]
+            ci[0] = ci[0] + 1
+            for q in 0 to np step 1 {
+                hf_x[pi[0]] = hfDecode(b[i] as i32) * 64 + hfDecode(b[i + 1] as i32) - HF_OFFSET
+                hf_y[pi[0]] = hfDecode(b[i + 2] as i32) * 64 + hfDecode(b[i + 3] as i32) - HF_OFFSET
+                i = i + 4
+                pi[0] = pi[0] + 1
+            }
+        }
+        # skip the separator
+        i = i + 1
+        g = g + 1
+    }
+}
+
+function hfInit() -> void {
+    if hf_ready {
+        return
+    }
+    hf_ready = true
+    let cap: i32 = 40000
+    hf_adv = calloc((2 * HF_GLYPHS) as i64, 4) as ptr<i32>
+    hf_cStart = calloc((2 * HF_GLYPHS) as i64, 4) as ptr<i32>
+    hf_cCount = calloc((2 * HF_GLYPHS) as i64, 4) as ptr<i32>
+    hf_cLen = calloc(2048, 4) as ptr<i32>
+    hf_cPt = calloc(2048, 4) as ptr<i32>
+    hf_x = calloc(cap as i64, 4) as ptr<i32>
+    hf_y = calloc(cap as i64, 4) as ptr<i32>
+    let counters: ptr<i32> = calloc(4, 4) as ptr<i32>
+    hfParse(0, hfDataRegular(), &counters[0], &counters[0], &counters[1])
+    hfParse(1, hfDataBold(), &counters[0], &counters[0], &counters[1])
+}
+
+# Glyph index of a character code, or -1 when there is none.
+function hfGlyph(ch: i32) -> i32 {
+    if ch == 126 {
+        return 95
+    }
+    if ch >= 32 and ch <= 125 {
+        return ch - 32
+    }
+    return -1
+}
+
+# Advance of a character in points at the given size.
+export function hdCharAdvance(ch: i32, size: f64, face: i32) -> f64 {
+    hfInit()
+    let g: i32 = hfGlyph(ch)
+    if g < 0 {
+        return 0.0
+    }
+    return (hf_adv[face * HF_GLYPHS + g] as f64) * size / HF_EM
+}
+
+# Width of a string in points at the given size, with extra tracking in em.
+export function hdTextWidthT(s: string, size: f64, face: i32, tracking: f64) -> f64 {
+    hfInit()
+    let b: ptr<u8> = s as ptr<u8>
+    let mut w: f64 = 0.0
+    let mut i: i32 = 0
+    while b[i] != 0 {
+        w = w + hdCharAdvance(b[i] as i32, size, face) + tracking * size
+        i = i + 1
+    }
+    return w
+}
+
+export function hdTextWidth(s: string, size: f64, face: i32) -> f64 {
+    return hdTextWidthT(s, size, face, 0.0)
+}
+
+# Rasterise glyph g at the pixel size px with the pen a quarter-pixel step xq to the right of a
+# pixel boundary. Returns the cache slot, or -1 when the glyph does not fit the scratch buffer.
+function hfRaster(d: ptr<HudDisplay>, face: i32, g: i32, px: f64, xq: i32, key: i32, slot: i32) -> i32 {
+    let gx: i32 = face * HF_GLYPHS + g
+    let sc: f64 = px / HF_EM
+    let xo: f64 = (xq as f64) * 0.25
+    let nc: i32 = hf_cCount[gx]
+    if nc == 0 {
+        d.gcKey[slot] = key
+        d.gcInfo[4 * slot] = 0
+        d.gcInfo[4 * slot + 1] = 0
+        d.gcInfo[4 * slot + 2] = 0
+        d.gcInfo[4 * slot + 3] = 0
+        d.gcOff[slot] = d.gcUsed
+        d.gcCount = d.gcCount + 1
+        return slot
+    }
+    let mut minx: f64 = 1.0e30
+    let mut miny: f64 = 1.0e30
+    let mut maxx: f64 = -1.0e30
+    let mut maxy: f64 = -1.0e30
+    for c in 0 to nc step 1 {
+        let ci: i32 = hf_cStart[gx] + c
+        for q in 0 to hf_cLen[ci] step 1 {
+            let pi: i32 = hf_cPt[ci] + q
+            let x: f64 = (hf_x[pi] as f64) * sc + xo
+            let y: f64 = -(hf_y[pi] as f64) * sc
+            minx = hdMinF(minx, x)
+            maxx = hdMaxF(maxx, x)
+            miny = hdMinF(miny, y)
+            maxy = hdMaxF(maxy, y)
+        }
+    }
+    let bx: i32 = floor(minx) as i32
+    let by: i32 = floor(miny) as i32
+    let bw: i32 = (floor(maxx) as i32) + 1 - bx
+    let bh: i32 = (floor(maxy) as i32) + 1 - by
+    let stride: i32 = bw + 2
+    if stride * bh > d.accCap or bw < 1 or bh < 1 {
+        return -1
+    }
+    if d.gcUsed + bw * bh > HD_GC_POOL {
+        return -2
+    }
+    memset(d.acc as ptr<void>, 0, (stride * bh * 8) as i64)
+    for c in 0 to nc step 1 {
+        let ci: i32 = hf_cStart[gx] + c
+        let n: i32 = hf_cLen[ci]
+        let p0: i32 = hf_cPt[ci]
+        for q in 0 to n step 1 {
+            let a: i32 = p0 + q
+            let e: i32 = p0 + (q + 1) % n
+            let x0: f64 = (hf_x[a] as f64) * sc + xo - (bx as f64)
+            let y0: f64 = -(hf_y[a] as f64) * sc - (by as f64)
+            let x1: f64 = (hf_x[e] as f64) * sc + xo - (bx as f64)
+            let y1: f64 = -(hf_y[e] as f64) * sc - (by as f64)
+            hdAccLine(d.acc, stride, bh, x0, y0, x1, y1)
+        }
+    }
+    let off: i32 = d.gcUsed
+    for r in 0 to bh step 1 {
+        let mut s: f64 = 0.0
+        for c in 0 to bw step 1 {
+            s = s + d.acc[r * stride + c]
+            let cv: f64 = hdMinF(s, 1.0)
+            let cv2: f64 = hdMinF(-s, 1.0)
+            let mut m: f64 = cv
+            if cv2 > cv {
+                m = cv2
+            }
+            d.gcPool[off + r * bw + c] = (m * 255.0 + 0.5) as u8
+        }
+    }
+    d.gcKey[slot] = key
+    d.gcOff[slot] = off
+    d.gcInfo[4 * slot] = bx
+    d.gcInfo[4 * slot + 1] = by
+    d.gcInfo[4 * slot + 2] = bw
+    d.gcInfo[4 * slot + 3] = bh
+    d.gcUsed = off + bw * bh
+    d.gcCount = d.gcCount + 1
+    return slot
+}
+
+# The cache slot of a glyph, rasterising it on a miss. Returns -1 when it cannot be drawn.
+function hfSlot(d: ptr<HudDisplay>, face: i32, g: i32, px: f64, xq: i32) -> i32 {
+    let sq: i32 = hdRoundI(px * 4.0)
+    let key: i32 = ((sq << 10) | (g << 3) | (face << 2) | (xq & 3)) + 1
+    let mut slot: i32 = ((key * 9) ^ (key >> 9) ^ (key >> 15)) & (HD_GC_SLOTS - 1)
+    let mut tries: i32 = 0
+    while tries < HD_GC_SLOTS {
+        let k: i32 = d.gcKey[slot]
+        if k == key {
+            return slot
+        }
+        if k == 0 {
+            if d.gcCount > (HD_GC_SLOTS * 3) / 4 {
+                hdGlyphCacheClear(d)
+                return hfSlot(d, face, g, px, xq)
+            }
+            let r: i32 = hfRaster(d, face, g, px, xq, key, slot)
+            if r == -2 {
+                hdGlyphCacheClear(d)
+                return hfSlot(d, face, g, px, xq)
+            }
+            return r
+        }
+        slot = (slot + 1) & (HD_GC_SLOTS - 1)
+        tries = tries + 1
+    }
+    hdGlyphCacheClear(d)
+    return -1
+}
+
+# Draw a glyph with the pen at (penX, baseY) in device pixels. Returns nothing.
+function hfBlit(d: ptr<HudDisplay>, face: i32, g: i32, px: f64, penX: f64, baseY: i32) -> void {
+    let xi: i32 = floor(penX) as i32
+    let xq: i32 = ((penX - (xi as f64)) * 4.0) as i32
+    let slot: i32 = hfSlot(d, face, g, px, xq)
+    if slot < 0 {
+        return
+    }
+    let bw: i32 = d.gcInfo[4 * slot + 2]
+    let bh: i32 = d.gcInfo[4 * slot + 3]
+    if bw == 0 {
+        return
+    }
+    let ox: i32 = xi + d.gcInfo[4 * slot]
+    let oy: i32 = baseY + d.gcInfo[4 * slot + 1]
+    let off: i32 = d.gcOff[slot]
+    let y0: i32 = hdMaxI(oy, d.cy0)
+    let y1: i32 = hdMinI(oy + bh, d.cy1)
+    let x0: i32 = hdMaxI(ox, d.cx0)
+    let x1: i32 = hdMinI(ox + bw, d.cx1)
+    if d.gm == 0 {
+        # solid paint: integer blend straight from the coverage bytes
+        let px: ptr<u8> = d.px
+        let pool: ptr<u8> = d.gcPool
+        let sai: i32 = (d.sa + 0.5) as i32
+        let sr: i32 = d.sr
+        let sg: i32 = d.sg
+        let sb: i32 = d.sb
+        for y in y0 to y1 step 1 {
+            let row: i32 = off + (y - oy) * bw - ox
+            let prow: i32 = 3 * (y * d.w)
+            for x in x0 to x1 step 1 {
+                let c: i32 = pool[row + x] as i32
+                if c > 0 {
+                    let mut ai: i32 = (c * sai + 127) / 255
+                    if ai > 0 {
+                        if ai > 255 {
+                            ai = 255
+                        }
+                        let wa: i32 = ai + (ai >> 7)
+                        let wi: i32 = 256 - wa
+                        let i: i32 = prow + 3 * x
+                        px[i] = (((px[i] as i32) * wi + sr * wa + 128) >> 8) as u8
+                        px[i + 1] = (((px[i + 1] as i32) * wi + sg * wa + 128) >> 8) as u8
+                        px[i + 2] = (((px[i + 2] as i32) * wi + sb * wa + 128) >> 8) as u8
+                    }
+                }
+            }
+        }
+        return
+    }
+    for y in y0 to y1 step 1 {
+        let row: i32 = off + (y - oy) * bw - ox
+        for x in x0 to x1 step 1 {
+            let c: i32 = d.gcPool[row + x] as i32
+            if c > 0 {
+                hdBlendPx(d, x, y, (c as f64) * 0.00392156862745098)
+            }
+        }
+    }
+}
+
+# Draw a string. (x, y) is the anchor in points: the baseline by default, or the middle or the top
+# of the capital letters with HD_MID or HD_TOP. align combines HD_LEFT, HD_CENTER or HD_RIGHT with
+# one of those. size is the em size in points. Returns the width drawn in points.
+export function hdTextT(d: ptr<HudDisplay>, x: f64, y: f64, s: string, size: f64, face: i32, align: i32, tracking: f64) -> f64 {
+    hfInit()
+    let w: f64 = hdTextWidthT(s, size, face, tracking)
+    let px: f64 = size * d.s
+    let h: i32 = align & 3
+    let v: i32 = align & 12
+    let mut x0: f64 = x
+    if h == HD_CENTER {
+        x0 = x - 0.5 * w
+    }
+    if h == HD_RIGHT {
+        x0 = x - w
+    }
+    let mut yb: f64 = y
+    let cap: f64 = HF_CAP / HF_EM * size
+    if v == HD_MID {
+        yb = y + 0.5 * cap
+    }
+    if v == HD_TOP {
+        yb = y + cap
+    }
+    let mut pen: f64 = (x0 + d.ox) * d.s
+    let baseY: i32 = hdRoundI((yb + d.oy) * d.s)
+    let b: ptr<u8> = s as ptr<u8>
+    let mut i: i32 = 0
+    while b[i] != 0 {
+        let g: i32 = hfGlyph(b[i] as i32)
+        if g >= 0 {
+            hfBlit(d, face, g, px, pen, baseY)
+            pen = pen + ((hf_adv[face * HF_GLYPHS + g] as f64) * px / HF_EM) + tracking * px
+        }
+        i = i + 1
+    }
+    return w
+}
+
+export function hdText(d: ptr<HudDisplay>, x: f64, y: f64, s: string, size: f64, face: i32, align: i32) -> f64 {
+    return hdTextT(d, x, y, s, size, face, align, 0.0)
+}
+
+# ---- number formatting ---------------------------------------------------------------------------
+
+const HN_RING: i32 = 128
+const HN_BUF: i32 = 128
+let mut hn_pool: ptr<u8> = null
+let mut hn_next: i32 = 0
+
+function hnSlot() -> ptr<u8> {
+    if hn_pool == null {
+        hn_pool = calloc((HN_RING * HN_BUF) as i64, 1) as ptr<u8>
+    }
+    let b: ptr<u8> = &hn_pool[hn_next * HN_BUF]
+    hn_next = (hn_next + 1) % HN_RING
+    return b
+}
+
+# Write the digits of v (at least minDigits) at b[pos...]. Returns the new position.
+function hnPutInt(b: ptr<u8>, pos: i32, v: i64, minDigits: i32) -> i32 {
+    let digits: ptr<u8> = calloc(24, 1) as ptr<u8>
+    let mut n: i32 = 0
+    let mut x: i64 = v
+    if x < 0 {
+        x = 0
+    }
+    while x > 0 {
+        digits[n] = (48 + (x % 10)) as u8
+        x = x / 10
+        n = n + 1
+    }
+    while n < minDigits {
+        digits[n] = 48
+        n = n + 1
+    }
+    if n == 0 {
+        digits[0] = 48
+        n = 1
+    }
+    let mut p: i32 = pos
+    let mut k: i32 = n - 1
+    while k >= 0 {
+        b[p] = digits[k]
+        p = p + 1
+        k = k - 1
+    }
+    return p
+}
+
+# The number with a fixed count of decimals. The string stays valid for the next 128 calls.
+export function hdNum(v: f64, decimals: i32) -> string {
+    let b: ptr<u8> = hnSlot()
+    let mut sc: i64 = 1
+    for i in 0 to decimals step 1 {
+        sc = sc * 10
+    }
+    let a: f64 = hdClampF(v, -1.0e12, 1.0e12)
+    let mut m: f64 = a
+    if m < 0.0 {
+        m = -m
+    }
+    let scaled: i64 = floor(m * (sc as f64) + 0.5) as i64
+    let mut p: i32 = 0
+    if a < 0.0 and scaled != 0 {
+        b[0] = 45
+        p = 1
+    }
+    p = hnPutInt(b, p, scaled / sc, 1)
+    if decimals > 0 {
+        b[p] = 46
+        p = p + 1
+        p = hnPutInt(b, p, scaled % sc, decimals)
+    }
+    b[p] = 0
+    return b as string
+}
+
+# The number with at least `width` integer digits, padded with zeros.
+export function hdNumPad(v: f64, width: i32) -> string {
+    let b: ptr<u8> = hnSlot()
+    let n: i64 = floor(v + 0.5) as i64
+    let p: i32 = hnPutInt(b, 0, n, width)
+    b[p] = 0
+    return b as string
+}
+
+# A time as m:ss.mmm, or h:mm:ss when it is an hour or more and decimals is 0.
+export function hdClock(sec: f64, decimals: i32) -> string {
+    let b: ptr<u8> = hnSlot()
+    let mut t: f64 = sec
+    if t < 0.0 {
+        t = 0.0
+    }
+    let ms: i64 = floor(t * 1000.0 + 0.5) as i64
+    let mut p: i32 = 0
+    if decimals == 0 {
+        let total: i64 = ms / 1000
+        let hh: i64 = total / 3600
+        let mm: i64 = (total / 60) % 60
+        let ss: i64 = total % 60
+        if hh > 0 {
+            p = hnPutInt(b, p, hh, 1)
+            b[p] = 58
+            p = p + 1
+            p = hnPutInt(b, p, mm, 2)
+        } else {
+            p = hnPutInt(b, p, mm, 1)
+        }
+        b[p] = 58
+        p = p + 1
+        p = hnPutInt(b, p, ss, 2)
+        b[p] = 0
+        return b as string
+    }
+    let mm: i64 = ms / 60000
+    let ss: i64 = (ms / 1000) % 60
+    let frac: i64 = ms % 1000
+    p = hnPutInt(b, p, mm, 1)
+    b[p] = 58
+    p = p + 1
+    p = hnPutInt(b, p, ss, 2)
+    b[p] = 46
+    p = p + 1
+    if decimals == 1 {
+        p = hnPutInt(b, p, frac / 100, 1)
+    } elif decimals == 2 {
+        p = hnPutInt(b, p, frac / 10, 2)
+    } else {
+        p = hnPutInt(b, p, frac, 3)
+    }
+    b[p] = 0
+    return b as string
+}
+
+# A signed time difference as +0.123 or -0.123.
+export function hdDelta(sec: f64, decimals: i32) -> string {
+    let b: ptr<u8> = hnSlot()
+    let mut p: i32 = 0
+    let mut v: f64 = sec
+    if v < 0.0 {
+        b[0] = 45
+        v = -v
+    } else {
+        b[0] = 43
+    }
+    p = 1
+    let src: string = hdNum(v, decimals)
+    let sb: ptr<u8> = src as ptr<u8>
+    let mut i: i32 = 0
+    while sb[i] != 0 {
+        b[p] = sb[i]
+        p = p + 1
+        i = i + 1
+    }
+    b[p] = 0
+    return b as string
+}
+
+# Two strings joined, for a value followed by its unit. Valid for the next 128 calls.
+export function hdJoin(a: string, c: string) -> string {
+    let b: ptr<u8> = hnSlot()
+    let mut p: i32 = 0
+    let sa: ptr<u8> = a as ptr<u8>
+    let sc: ptr<u8> = c as ptr<u8>
+    let mut i: i32 = 0
+    while sa[i] != 0 and p < HN_BUF - 2 {
+        b[p] = sa[i]
+        p = p + 1
+        i = i + 1
+    }
+    i = 0
+    while sc[i] != 0 and p < HN_BUF - 2 {
+        b[p] = sc[i]
+        p = p + 1
+        i = i + 1
+    }
+    b[p] = 0
+    return b as string
+}

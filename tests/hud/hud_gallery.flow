@@ -1,0 +1,288 @@
+# Renders every layout and every widget to PPM files for review. Layouts go to build/hud_gallery/layouts,
+# widgets to build/hud_gallery/widgets, both at scale 2 so the Retina rendering is visible.
+# tools/run_hud_gallery.sh runs this and converts the files to PNG in docs/media/hud.
+#   flow run tests/hud/hud_gallery.flow
+
+import hud.draw { HudDisplay, hdClear, hdColor, hdRect, hdOrigin, hdLayoutScale, hdClipReset }
+import hud.hud { hud_display_new, hud_draw }
+import hud.state { HudState, hudStateOf, hudSetTrack, hudSetOpponents }
+import hud.telemetry { HudTelemetry, hudTelemetryNew, hudTelemetryReset }
+import hud.config { HudConfig, hudConfigNew, HUD_LAYOUT_COCKPIT, HUD_LAYOUT_CHASE, HUD_LAYOUT_RACE, HUD_LAYOUT_TELEMETRY, HUD_LAYOUT_DEBUG, HUD_PALETTE_SAFE, HUD_NIGHT_ON, HUD_SPEED_MPH, HUD_TEMP_F, HUD_FUEL_MPG }
+import hud.theme { hudThemeApply }
+import hud.update { hudUpdate }
+import hud.dials { hudTach, hudSpeed, hudGear, hudShiftLights, hudCompact }
+import hud.meters { hudPedals, hudAssists, hudSteering, hudGMeter, hudEngine, hudConsumption, hudTires, hudTiresRow }
+import hud.status { hudWarnings, hudSignals, hudOdo, hudClockTemp, hudLapPanel, hudPosition, hudMinimap, hudGraphs, hudDebug, hudDeltaBar }
+import hud.demo { hudDemoFill, hudDemoTrack, HUD_DEMO_CORNER, HUD_DEMO_BRAKING, HUD_DEMO_ELECTRIC, HUD_DEMO_SPARSE, HUD_DEMO_REDLINE, HUD_DEMO_LAUNCH }
+import hud.image { hdWritePpm }
+import hud.text { hdJoin }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# A dusk backdrop with a road, so transparency has something to show.
+function backdrop(p: ptr<u8>, w: i32, h: i32) -> void {
+    for y in 0 to h step 1 {
+        let f: f64 = (y as f64) / (h as f64)
+        for x in 0 to w step 1 {
+            let i: i32 = 3 * (y * w + x)
+            if f < 0.5 {
+                let k: f64 = f / 0.5
+                p[i] = (32.0 + 90.0 * k) as u8
+                p[i + 1] = (54.0 + 74.0 * k) as u8
+                p[i + 2] = (94.0 + 40.0 * k) as u8
+            } else {
+                let k: f64 = (f - 0.5) / 0.5
+                let cx: f64 = ((x as f64) / (w as f64) - 0.5) * 2.0
+                let road: f64 = 0.04 + 0.9 * k
+                if cx < road and cx > -road {
+                    p[i] = (52.0 - 14.0 * k) as u8
+                    p[i + 1] = (54.0 - 14.0 * k) as u8
+                    p[i + 2] = (58.0 - 14.0 * k) as u8
+                } else {
+                    p[i] = (44.0 - 12.0 * k) as u8
+                    p[i + 1] = (84.0 - 20.0 * k) as u8
+                    p[i + 2] = (52.0 - 14.0 * k) as u8
+                }
+            }
+        }
+    }
+}
+
+struct Scene {
+    p: ptr<u8>,
+    d: ptr<HudDisplay>,
+    s: ptr<HudState>,
+    t: ptr<HudTelemetry>,
+    c: ptr<HudConfig>
+}
+
+function sceneNew(w: i32, h: i32, scale: f64) -> ptr<Scene> {
+    let sc: ptr<Scene> = calloc(1, sizeof<Scene>()) as ptr<Scene>
+    sc.p = calloc((w * h * 3) as i64, 1) as ptr<u8>
+    sc.d = hud_display_new(sc.p, w, h, scale)
+    sc.s = hudStateOf(sc.d)
+    sc.t = hudTelemetryNew()
+    sc.c = hudConfigNew()
+    let xs: ptr<f64> = calloc(400, 8) as ptr<f64>
+    let zs: ptr<f64> = calloc(400, 8) as ptr<f64>
+    hudDemoTrack(xs, zs, 400)
+    hudSetTrack(sc.s, xs, zs, 400, 1)
+    let ox: ptr<f64> = calloc(3, 8) as ptr<f64>
+    let oz: ptr<f64> = calloc(3, 8) as ptr<f64>
+    ox[0] = xs[120]
+    oz[0] = zs[120]
+    ox[1] = xs[150]
+    oz[1] = zs[150]
+    ox[2] = xs[60]
+    oz[2] = zs[60]
+    hudSetOpponents(sc.s, ox, oz, 3)
+    return sc
+}
+
+# Run the time dependent state through 12 seconds of a varying drive that ends at the snapshot, so the
+# histories, the g trail and the needles have content.
+function warm(sc: ptr<Scene>, kind: i32) -> void {
+    for i in 0 to 720 step 1 {
+        let ph: f64 = (i as f64) / 60.0
+        hudDemoFill(sc.t, kind, ph)
+        if i < 660 {
+            let k: f64 = (ph - 11.0) / 11.0
+            sc.t.speed_ms = 34.0 + 10.0 * sin(ph * 0.6)
+            sc.t.throttle = 0.5 + 0.5 * sin(ph * 0.9)
+            sc.t.brake = 0.0
+            if sc.t.throttle < 0.2 {
+                sc.t.brake = 0.6
+            }
+            sc.t.steer_wheel_rad = 0.5 * sin(ph * 0.7)
+            sc.t.accel_lat_ms2 = 11.0 * sin(ph * 0.7)
+            sc.t.accel_long_ms2 = 4.0 * sin(ph * 0.9 + 1.0)
+            sc.t.rpm = 4600.0 + 2000.0 * sin(ph * 0.9)
+        }
+        hudThemeApply(sc.s, sc.c, sc.t)
+        hudUpdate(sc.d, sc.s, sc.c, sc.t)
+    }
+    # the end state is the snapshot itself, for two more seconds
+    for i in 0 to 120 step 1 {
+        hudDemoFill(sc.t, kind, 12.0 + (i as f64) / 60.0)
+        hudThemeApply(sc.s, sc.c, sc.t)
+        hudUpdate(sc.d, sc.s, sc.c, sc.t)
+    }
+}
+
+function begin(sc: ptr<Scene>) -> void {
+    let d: ptr<HudDisplay> = sc.d
+    backdrop(sc.p, d.w, d.h)
+    hdClipReset(d)
+    hdOrigin(d, 0.0, 0.0)
+    hdLayoutScale(d, 1.0)
+}
+
+function finish(sc: ptr<Scene>, name: string) -> void {
+    hdWritePpm(name, sc.p, sc.d.w, sc.d.h)
+}
+
+# One widget on a canvas of w x h points at scale 2.
+function widget(id: i32, name: string, w: i32, h: i32, kind: i32) -> void {
+    let sc: ptr<Scene> = sceneNew(w * 2, h * 2, 2.0)
+    warm(sc, kind)
+    let d: ptr<HudDisplay> = sc.d
+    let s: ptr<HudState> = sc.s
+    let c: ptr<HudConfig> = sc.c
+    let t: ptr<HudTelemetry> = sc.t
+    begin(sc)
+    if id == 0 {
+        hudTach(d, s, c, t, 150.0, 150.0, 130.0)
+    } elif id == 1 {
+        c.tach_digital = 1
+        hudTach(d, s, c, t, 150.0, 90.0, 130.0)
+    } elif id == 2 {
+        hudSpeed(d, s, c, t, 150.0, 150.0, 130.0)
+    } elif id == 3 {
+        c.speed_unit = HUD_SPEED_MPH
+        hudSpeed(d, s, c, t, 150.0, 150.0, 130.0)
+    } elif id == 4 {
+        c.speed_digital = 1
+        hudSpeed(d, s, c, t, 150.0, 90.0, 130.0)
+    } elif id == 5 {
+        hudGear(d, s, c, t, 50.0, 60.0, 64.0)
+        t.gear = 0.0
+        hudGear(d, s, c, t, 130.0, 60.0, 64.0)
+        t.gear = -1.0
+        hudGear(d, s, c, t, 210.0, 60.0, 64.0)
+        t.gear = 1.0
+        t.clutch_slip_rads = 120.0
+        hudGear(d, s, c, t, 290.0, 60.0, 64.0)
+    } elif id == 6 {
+        hudShiftLights(d, s, c, t, 150.0, 20.0, 260.0)
+        t.rpm = 6300.0
+        s.rpmV = 6300.0
+        hudShiftLights(d, s, c, t, 150.0, 50.0, 260.0)
+        s.rpmV = 6650.0
+        hudShiftLights(d, s, c, t, 150.0, 80.0, 260.0)
+        s.rpmV = 7000.0
+        s.shiftHold = 0.1
+        s.shiftT = 0.02
+        hudShiftLights(d, s, c, t, 150.0, 110.0, 260.0)
+    } elif id == 7 {
+        hudPedals(d, s, c, t, 30.0, 20.0, 90.0)
+        hudAssists(d, s, c, t, 140.0, 40.0, 150.0)
+        t.abs_active = 1.0
+        t.esc_active = 1.0
+        hudAssists(d, s, c, t, 140.0, 80.0, 150.0)
+    } elif id == 8 {
+        hudSteering(d, s, c, t, 100.0, 80.0, 60.0)
+    } elif id == 9 {
+        hudGMeter(d, s, c, t, 110.0, 100.0, 80.0, 1)
+    } elif id == 10 {
+        hudEngine(d, s, c, t, 20.0, 20.0, 300.0, 24.0)
+        hudConsumption(d, s, c, t, 20.0, 150.0, 200.0)
+    } elif id == 11 {
+        hudEngine(d, s, c, t, 20.0, 20.0, 300.0, 24.0)
+    } elif id == 12 {
+        hudTires(d, s, c, t, 10.0, 10.0, 270.0, 280.0)
+    } elif id == 13 {
+        hudTiresRow(d, s, c, t, 10.0, 10.0, 300.0, 100.0)
+    } elif id == 14 {
+        t.check_engine = 1.0
+        t.oil_pressure_low = 1.0
+        t.battery_warning = 1.0
+        t.handbrake_on = 1.0
+        t.abs_active = 1.0
+        t.tc_active = 1.0
+        t.esc_active = 1.0
+        t.seatbelt_open = 1.0
+        t.door_open = 1.0
+        t.damage = 0.8
+        t.lights_low = 1.0
+        t.lights_high = 1.0
+        hudWarnings(d, s, c, t, 150.0, 40.0, 26.0, 6)
+    } elif id == 15 {
+        s.blinkT = 0.0
+        hudSignals(d, s, c, t, 100.0, 30.0, 34.0, 60.0)
+    } elif id == 16 {
+        hudOdo(d, s, c, t, 20.0, 20.0, 170.0)
+        hudClockTemp(d, s, c, t, 280.0, 30.0)
+    } elif id == 17 {
+        hudLapPanel(d, s, c, t, 10.0, 10.0, 320.0)
+    } elif id == 18 {
+        hudPosition(d, s, c, t, 10.0, 10.0, 230.0)
+    } elif id == 19 {
+        hudMinimap(d, s, c, t, 10.0, 10.0, 260.0, 260.0)
+    } elif id == 20 {
+        hudGraphs(d, s, c, t, 10.0, 10.0, 600.0, 440.0)
+    } elif id == 21 {
+        hudDebug(d, s, c, t, 10.0, 10.0, 340.0)
+    } elif id == 22 {
+        hudCompact(d, s, c, t, 110.0, 110.0, 90.0, true, true, true)
+    }
+    finish(sc, name)
+}
+
+function layout(name: string, kind: i32, lay: i32, tweak: i32) -> void {
+    let sc: ptr<Scene> = sceneNew(2880, 1800, 2.0)
+    sc.c.layout = lay
+    if tweak == 1 {
+        sc.c.palette = HUD_PALETTE_SAFE
+    }
+    if tweak == 2 {
+        sc.c.night = HUD_NIGHT_ON
+    }
+    if tweak == 3 {
+        sc.c.speed_unit = HUD_SPEED_MPH
+        sc.c.temp_unit = HUD_TEMP_F
+        sc.c.fuel_unit = HUD_FUEL_MPG
+    }
+    if tweak == 4 {
+        sc.c.tach_digital = 1
+        sc.c.speed_digital = 1
+    }
+    if tweak == 5 {
+        sc.c.opacity = 0.6
+    }
+    if tweak >= 10 {
+        sc.c.mfd_page = tweak - 10
+    }
+    warm(sc, kind)
+    for i in 0 to 90 step 1 {
+        backdrop(sc.p, 2880, 1800)
+        hudDemoFill(sc.t, kind, 14.0 + (i as f64) / 60.0)
+        hud_draw(sc.d, sc.t, sc.c)
+    }
+    finish(sc, name)
+}
+
+function main() -> i32 {
+    layout("build/hud_gallery/layouts/cockpit_trip.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 10)
+    layout("build/hud_gallery/layouts/cockpit_tires.ppm", HUD_DEMO_BRAKING, HUD_LAYOUT_COCKPIT, 11)
+    layout("build/hud_gallery/layouts/cockpit_drive.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 12)
+    layout("build/hud_gallery/layouts/cockpit_power.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 13)
+    layout("build/hud_gallery/layouts/cockpit_ev.ppm", HUD_DEMO_ELECTRIC, HUD_LAYOUT_COCKPIT, 13)
+    layout("build/hud_gallery/layouts/cockpit_redline.ppm", HUD_DEMO_REDLINE, HUD_LAYOUT_COCKPIT, 10)
+    layout("build/hud_gallery/layouts/cockpit_launch.ppm", HUD_DEMO_LAUNCH, HUD_LAYOUT_COCKPIT, 10)
+    layout("build/hud_gallery/layouts/cockpit_digital.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 4)
+    layout("build/hud_gallery/layouts/cockpit_sparse.ppm", HUD_DEMO_SPARSE, HUD_LAYOUT_COCKPIT, 10)
+    layout("build/hud_gallery/layouts/cockpit_safe.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 1)
+    layout("build/hud_gallery/layouts/cockpit_night.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 2)
+    layout("build/hud_gallery/layouts/cockpit_mph.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 3)
+    layout("build/hud_gallery/layouts/cockpit_transparent.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_COCKPIT, 5)
+    layout("build/hud_gallery/layouts/chase.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_CHASE, 0)
+    layout("build/hud_gallery/layouts/race.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_RACE, 0)
+    layout("build/hud_gallery/layouts/race_safe.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_RACE, 1)
+    layout("build/hud_gallery/layouts/telemetry.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_TELEMETRY, 0)
+    layout("build/hud_gallery/layouts/debug.ppm", HUD_DEMO_CORNER, HUD_LAYOUT_DEBUG, 0)
+    let names: array<string, 23> = ["tach", "tach_digital", "speed", "speed_mph", "speed_digital", "gear", "shift_lights", "pedals_assists", "steering", "gmeter", "engine_ice", "engine_ev", "tires", "tires_row", "warnings", "signals", "odo_clock", "lap", "position", "minimap", "graphs", "debug", "compact"]
+    let ws: array<i32, 23> = [300, 300, 300, 300, 300, 340, 300, 300, 200, 220, 340, 340, 290, 320, 300, 200, 320, 340, 250, 280, 620, 360, 220]
+    let hs: array<i32, 23> = [300, 190, 300, 300, 190, 120, 130, 140, 190, 220, 200, 120, 300, 120, 90, 60, 60, 200, 140, 280, 460, 240, 220]
+    let kinds: array<i32, 23> = [HUD_DEMO_REDLINE, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_BRAKING, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_ELECTRIC, HUD_DEMO_BRAKING, HUD_DEMO_BRAKING, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER, HUD_DEMO_CORNER]
+    for i in 0 to 23 step 1 {
+        let b: string = "build/hud_gallery/widgets/"
+        widget(i, hdJoinPath(b, names[i]), ws[i], hs[i], kinds[i])
+    }
+    return 0
+}
+
+function hdJoinPath(dir: string, name: string) -> string {
+    return hdJoin(hdJoin(dir, name), ".ppm")
+}

@@ -1,0 +1,198 @@
+# Behaviour of the views: the key map, the slide of the panel, the rotation limit of the animation, the
+# synchroniser ring during a shift, the fill from the drivetrain, and the motor panel of the electric drive.
+
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrCombustionSaloon, dtrElectricCar, dtrInit }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStep, dtrRigCar }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import electric.pmsm { pm_torque }
+import viz.state { VizState, vizStateNew, vizFillFromDrivetrain }
+import viz.gearbox { VizGearView, vizGearViewNew, vizGearUpdate, vizSyncSlide }
+import viz.enginepanel { VizPanel, vizPanelNew, vizPanelUpdate }
+import viz.ui { VizUi, vizUiNew, vizUiUpdate, vizKeyPress, VIZK_P, VIZK_B, VIZK_K }
+import hud.testkit { hdtCheck, hdtNear, hdtFinish }
+
+function absv(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function keys() -> void {
+    let u: ptr<VizUi> = vizUiNew(dtrCombustionSaloon(), eng_params_skyactiv())
+    hdtCheck(u.pn.visible == 0, "the panel starts hidden")
+    hdtCheck(vizKeyPress(u, VIZK_P), "P is a key of the views")
+    hdtCheck(u.pn.visible == 1, "P shows the panel")
+    vizKeyPress(u, VIZK_P)
+    hdtCheck(u.pn.visible == 0, "P hides the panel")
+    let b0: i32 = u.gb.visible
+    vizKeyPress(u, VIZK_B)
+    hdtCheck(u.gb.visible == 1 - b0, "B toggles the gearbox view")
+    let m0: i32 = u.gb.mode
+    vizKeyPress(u, VIZK_K)
+    hdtCheck(u.gb.mode == 1 - m0, "K switches between cutaway and schematic")
+    hdtCheck(!vizKeyPress(u, 0), "another key is not taken")
+}
+
+function slide() -> void {
+    let u: ptr<VizUi> = vizUiNew(dtrCombustionSaloon(), eng_params_skyactiv())
+    let s: ptr<VizState> = vizStateNew()
+    s.rpm = 3000.0
+    vizKeyPress(u, VIZK_P)
+    let mut prev: f64 = u.pn.slide
+    let mut mono: bool = true
+    let mut t: f64 = 0.0
+    while t < 1.0 {
+        vizUiUpdate(u, s, 1.0 / 60.0)
+        if u.pn.slide < prev {
+            mono = false
+        }
+        prev = u.pn.slide
+        t = t + 1.0 / 60.0
+    }
+    println("slide after 1 s", u.pn.slide)
+    hdtCheck(mono, "the panel slides in monotonically")
+    hdtCheck(u.pn.slide > 0.999, "the panel is fully in after one second")
+    vizKeyPress(u, VIZK_P)
+    for i in 0 to 90 step 1 {
+        vizUiUpdate(u, s, 1.0 / 60.0)
+    }
+    hdtNear(u.pn.slide, 0.0, 1.0e-9, "the panel slides out")
+}
+
+function rotation() -> void {
+    let p: DtrParams = dtrCombustionSaloon()
+    let v: ptr<VizGearView> = vizGearViewNew(p)
+    let s: ptr<VizState> = vizStateNew()
+    s.gear = 3.0
+    s.rpm = 6000.0
+    s.rpm_redline = 7200.0
+    s.wheel_w_rl = 6000.0 * 0.10471975511965977 / (1.5 * 3.9)
+    s.wheel_w_rr = s.wheel_w_rl
+    s.wheel_w_fl = s.wheel_w_rl
+    s.wheel_w_fr = s.wheel_w_rl
+    vizGearUpdate(v, s, 0.05)
+    let i0: f64 = v.phiIn
+    let o0: f64 = v.phiOut
+    vizGearUpdate(v, s, 0.05)
+    let dIn: f64 = v.phiIn - i0
+    let dOut: f64 = v.phiOut - o0
+    println("input shaft turns", dIn * 57.29577951308232, "degrees in a frame, slow motion 1 :", v.slow)
+    hdtCheck(dIn * 57.29577951308232 <= v.capDeg + 1.0e-9, "the fastest element turns at most capDeg degrees per frame")
+    hdtCheck(v.slow > 100.0, "a frame of 50 ms at 6000 rpm is shown in slow motion")
+    hdtNear(dOut / dIn, 1.0 / 1.5, 1.0e-9, "the shaft speeds keep the ratio of the gear in slow motion")
+    # slow running is shown in real time at the true speed
+    s.rpm = 4.0
+    s.wheel_w_rl = 4.0 * 0.10471975511965977 / (1.5 * 3.9)
+    s.wheel_w_rr = s.wheel_w_rl
+    s.wheel_w_fl = s.wheel_w_rl
+    s.wheel_w_fr = s.wheel_w_rl
+    let i1: f64 = v.phiIn
+    vizGearUpdate(v, s, 0.05)
+    hdtNear(v.slow, 1.0, 1.0e-9, "slow running is shown in real time")
+    hdtNear(v.phiIn - i1, 4.0 * 0.10471975511965977 * 0.05, 1.0e-9, "real time rotation is the true angle")
+    # the panel: the crank advances by the true angle when slow, and is capped when fast
+    let pn: ptr<VizPanel> = vizPanelNew(eng_params_skyactiv())
+    s.rpm = 3.0
+    pn.theta = 0.0
+    vizPanelUpdate(pn, s, 0.1)
+    hdtNear(pn.theta, 1.8, 1.0e-9, "the crank turns the true angle at 3 rpm")
+    hdtCheck(pn.effDone == 0, "combustion sessions skip the unused motor efficiency map")
+    s.rpm = 5000.0
+    pn.theta = 0.0
+    vizPanelUpdate(pn, s, 0.05)
+    hdtCheck(absv(pn.theta) <= pn.capDeg + 1.0e-9 and pn.slow > 5.0, "the crank is capped at high rpm and reports the slow motion")
+}
+
+function sync() -> void {
+    # steady
+    hdtNear(vizSyncSlide(3, 3, 3, 0.0, false, 1), -1.0, 1.0e-12, "gear 3 slides ring B toward gear 3")
+    hdtNear(vizSyncSlide(4, 4, 4, 0.0, false, 1), 1.0, 1.0e-12, "gear 4 slides ring B toward gear 4")
+    hdtNear(vizSyncSlide(3, 3, 3, 0.0, false, 2), 0.0, 1.0e-12, "the other rings stay in neutral")
+    # a shift from 2 to 3: ring A leaves, ring B arrives
+    let mut a_prev: f64 = vizSyncSlide(0, 2, 3, 0.0, true, 2)
+    let mut b_prev: f64 = vizSyncSlide(0, 2, 3, 0.0, true, 1)
+    hdtNear(a_prev, 1.0, 1.0e-12, "at the start of the shift the old ring is still in")
+    hdtNear(b_prev, 0.0, 1.0e-12, "at the start of the shift the new ring is out")
+    let mut leave: bool = true
+    let mut arrive: bool = true
+    for i in 1 to 101 step 1 {
+        let p: f64 = (i as f64) / 100.0
+        let a: f64 = vizSyncSlide(0, 2, 3, p, true, 2)
+        let b: f64 = vizSyncSlide(0, 2, 3, p, true, 1)
+        if a > a_prev + 1.0e-12 {
+            leave = false
+        }
+        if absv(b) < absv(b_prev) - 1.0e-12 {
+            arrive = false
+        }
+        a_prev = a
+        b_prev = b
+    }
+    hdtCheck(leave, "the old ring only moves toward neutral")
+    hdtCheck(arrive, "the new ring only moves toward its gear")
+    hdtNear(vizSyncSlide(0, 2, 3, 0.5, true, 2), 0.0, 1.0e-12, "both rings are in neutral in the middle of the shift")
+    hdtNear(vizSyncSlide(0, 2, 3, 0.5, true, 1), 0.0, 1.0e-12, "both rings are in neutral in the middle of the shift (new)")
+    hdtNear(vizSyncSlide(0, 2, 3, 1.0, true, 1), -1.0, 1.0e-12, "at the end the new ring is in")
+    # a shift within one synchroniser: 1 to 2 goes through neutral
+    hdtNear(vizSyncSlide(0, 1, 2, 0.5, true, 2), 0.0, 1.0e-12, "a shift 1 to 2 passes through neutral")
+    hdtNear(vizSyncSlide(0, 1, 2, 1.0, true, 2), 1.0, 1.0e-12, "a shift 1 to 2 ends on the other side")
+}
+
+function fill() -> void {
+    let p: DtrParams = dtrCombustionSaloon()
+    let rig: DtrRig = dtrRigCar(1.2, 1500.0, 0.31)
+    let s: DtrState = dtrInit(p, 2, 10.0, 0.31, 0.9)
+    let w: DtrWheels = DtrWheels { w0: 31.0, w1: 31.5, w2: 32.0, w3: 33.0 }
+    let o: DtrRigOut = dtrRigStep(p, rig, s, w, 0.7, -1.0, 2, 0.0, 0.0, 0.002)
+    let v: ptr<VizState> = vizStateNew()
+    vizFillFromDrivetrain(v, p, o.out.state, o.out, w.w0, w.w1, w.w2, w.w3, 10.0, 0.7, 0.0, -1.0, null)
+    hdtNear(v.rpm, o.out.rpm, 1.0e-12, "rpm is the drivetrain rpm")
+    hdtNear(v.gear, 2.0, 1.0e-12, "gear is the engaged gear")
+    hdtNear(v.wheel_w_rr, 33.0, 1.0e-12, "wheel speeds come through")
+    hdtNear(v.wheel_t_rl, o.out.t2, 1.0e-12, "wheel torques come through")
+    hdtNear(v.clutch_torque_nm, o.out.clutchTorque, 1.0e-12, "clutch torque comes through")
+    hdtNear(v.engine_torque_nm, o.out.engineTorque, 1.0e-12, "engine torque comes through")
+    hdtNear(v.is_electric, 0.0, 0.0, "combustion flag")
+    hdtNear(v.gear_count, 6.0, 0.0, "gear count")
+    hdtNear(v.rpm_redline, p.redlineRpm, 0.0, "redline")
+}
+
+function electric() -> void {
+    let p: DtrParams = dtrElectricCar()
+    let pn: ptr<VizPanel> = vizPanelNew(eng_params_skyactiv())
+    let s: ptr<VizState> = vizStateNew()
+    s.is_electric = 1.0
+    s.rpm = 3000.0
+    s.engine_torque_nm = 150.0
+    s.dc_voltage_v = 355.0
+    pn.visible = 1
+    for i in 0 to 300 step 1 {
+        vizPanelUpdate(pn, s, 0.02)
+    }
+    println("motor at 3000 rpm and 150 N m: id", s.motor_id_a, "iq", s.motor_iq_a, "eta", s.motor_eta, "limit", s.motor_torque_limit_nm)
+    hdtCheck(pn.effDone == 264, "the efficiency map is complete")
+    hdtCheck(s.motor_eta > 0.80 and s.motor_eta < 0.99, "motor efficiency is plausible")
+    hdtCheck(s.motor_iq_a > 50.0, "iq carries the torque")
+    # the dq currents give back the shaft torque plus the loss torque, within 8 percent
+    let te: f64 = pm_torque(&pn.el.pm, s.motor_id_a, s.motor_iq_a, 333.15)
+    println("torque from the dq currents", te)
+    hdtCheck(te >= 150.0 and te < 162.0, "the dq currents give the requested torque plus the loss torque")
+    # a torque above the limit at 12000 rpm is clamped to the limit
+    s.rpm = 12000.0
+    s.engine_torque_nm = 300.0
+    for i in 0 to 5 step 1 {
+        vizPanelUpdate(pn, s, 0.06)
+    }
+    hdtCheck(s.motor_torque_limit_nm < 300.0 and s.motor_torque_limit_nm > 10.0, "the torque limit falls at high speed")
+}
+
+function main() -> i32 {
+    keys()
+    slide()
+    rotation()
+    sync()
+    fill()
+    electric()
+    return hdtFinish("viz_test_behavior")
+}

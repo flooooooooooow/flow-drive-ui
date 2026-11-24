@@ -1,0 +1,38 @@
+# @module hud.adapt_world
+# The track outline for the minimap from the two road sources of the repository: the closed track
+# of the standalone drive example (a vehicle.driver Path) and a road of the world (world.road, the
+# spline nodes of one road). Names carry a hud prefix.
+
+import vehicle.driver { Path }
+import world.road { wrRoadStart, wrRoadEnd, wrNodeX, wrNodeZ }
+import hud.state { HudState, hudSetTrack, HUD_MAX_TRACK }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# The outline of a standalone track path.
+export function hud_track_from_path(s: ptr<HudState>, path: Path) -> void {
+    let mut closed: i32 = 0
+    if path.closed {
+        closed = 1
+    }
+    hudSetTrack(s, path.x, path.z, path.count, closed)
+}
+
+# The outline of road rid of the world, from its centre line nodes. world.road must be built (wrBuild).
+export function hud_track_from_world_road(s: ptr<HudState>, rid: i32) -> void {
+    let a: i32 = wrRoadStart(rid)
+    let b: i32 = wrRoadEnd(rid)
+    let n: i32 = b - a
+    if n < 2 {
+        return
+    }
+    let xs: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let zs: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    for i in 0 to n step 1 {
+        xs[i] = wrNodeX(a + i)
+        zs[i] = wrNodeZ(a + i)
+    }
+    hudSetTrack(s, xs, zs, n, 0)
+}

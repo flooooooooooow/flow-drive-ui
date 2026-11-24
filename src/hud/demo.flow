@@ -1,0 +1,191 @@
+# @module hud.demo
+# Synthetic telemetry for the gallery and the tests: a fixed snapshot of a car in a given situation
+# with every field filled in, and a closed track outline for the minimap. Names carry a hud prefix.
+
+import hud.telemetry { HudTelemetry, hudTelemetryReset, hudSetWheel, HUD_WHEEL_FZ, HUD_WHEEL_SURFACE, HUD_WHEEL_CARCASS, HUD_WHEEL_PRESSURE, HUD_WHEEL_BRAKE, HUD_WHEEL_UTIL, HUD_WHEEL_WEAR }
+
+export const HUD_DEMO_CORNER: i32 = 0
+export const HUD_DEMO_BRAKING: i32 = 1
+export const HUD_DEMO_ELECTRIC: i32 = 2
+export const HUD_DEMO_SPARSE: i32 = 3
+export const HUD_DEMO_REDLINE: i32 = 4
+export const HUD_DEMO_LAUNCH: i32 = 5
+
+# A closed track of n points: a lobed loop about 700 m across.
+export function hudDemoTrack(xs: ptr<f64>, zs: ptr<f64>, n: i32) -> void {
+    for i in 0 to n step 1 {
+        let a: f64 = 6.283185307179586 * (i as f64) / (n as f64)
+        xs[i] = 300.0 * cos(a) + 90.0 * cos(3.0 * a)
+        zs[i] = 170.0 * sin(a) + 60.0 * sin(2.0 * a) - 40.0 * sin(3.0 * a)
+    }
+}
+
+# Fill every field for the situation kind. time is the telemetry clock in seconds.
+export function hudDemoFill(t: ptr<HudTelemetry>, kind: i32, time: f64) -> void {
+    hudTelemetryReset(t)
+    t.time_s = time
+    t.rpm_idle = 850.0
+    t.rpm_redline = 7200.0
+    t.rpm_shift = 6700.0
+    t.gear_count = 6.0
+    t.steer_lock_rad = 7.85
+    t.odo_m = 12834000.0
+    t.trip_m = 142300.0
+    t.fuel_used_kg = 10.4
+    t.clock_s = 14.0 * 3600.0 + 32.0 * 60.0
+    t.outside_c = 18.0
+    t.ambient_light = 0.9
+    t.lap = 3.0
+    t.lap_time_s = 71.482
+    t.last_lap_s = 84.713
+    t.best_lap_s = 83.944
+    t.sector = 1.0
+    t.sector1_s = 27.318
+    t.sector2_s = 0.0 / 0.0
+    t.sector3_s = 0.0 / 0.0
+    t.best_sector1_s = 27.402
+    t.best_sector2_s = 31.015
+    t.best_sector3_s = 25.527
+    t.delta_s = -0.312
+    t.position = 3.0
+    t.field_size = 12.0
+    t.gap_ahead_s = 1.84
+    t.gap_behind_s = 0.62
+    t.track_progress = 0.41
+    t.pos_x_m = 300.0 * cos(1.1) + 90.0 * cos(3.3)
+    t.pos_z_m = 170.0 * sin(1.1) + 60.0 * sin(2.2) - 40.0 * sin(3.3)
+    t.heading_rad = -2.1
+    t.frame_ms = 13.4
+    t.physics_ms = 0.62
+    t.draw_distance_m = 10000.0
+    t.coolant_c = 92.0
+    t.oil_c = 104.0
+    t.oil_pressure_kpa = 310.0
+    t.intake_c = 41.0
+    t.boost_kpa = 85.0
+    t.fuel_level = 0.62
+    t.is_electric = 0.0
+    t.speed_ms = 38.0
+    t.rpm = 5800.0
+    t.gear = 4.0
+    t.clutch_slip_rads = 0.0
+    t.throttle = 0.9
+    t.brake = 0.0
+    t.clutch = 0.0
+    t.steer_wheel_rad = 0.35
+    t.accel_long_ms2 = 2.0
+    t.accel_lat_ms2 = 11.3
+    t.fuel_rate_kgs = 0.0033
+    t.engine_torque_nm = 310.0
+    t.engine_power_w = 190000.0
+    t.abs_active = 0.0
+    t.tc_active = 1.0
+    t.esc_active = 0.0
+    t.check_engine = 0.0
+    t.oil_pressure_low = 0.0
+    t.battery_warning = 0.0
+    t.handbrake_on = 0.0
+    t.seatbelt_open = 0.0
+    t.door_open = 0.0
+    t.lights_low = 1.0
+    t.lights_high = 0.0
+    t.turn_left = 1.0
+    t.turn_right = 0.0
+    t.hazard = 0.0
+    t.damage = 0.1
+    let fz: array<f64, 4> = [5200.0, 3300.0, 4300.0, 2600.0]
+    let ts: array<f64, 4> = [96.0, 78.0, 104.0, 71.0]
+    let tc: array<f64, 4> = [88.0, 74.0, 95.0, 68.0]
+    let br: array<f64, 4> = [210.0, 190.0, 160.0, 150.0]
+    let ut: array<f64, 4> = [0.93, 0.62, 0.81, 0.45]
+    let wr: array<f64, 4> = [0.22, 0.16, 0.18, 0.12]
+    for i in 0 to 4 step 1 {
+        hudSetWheel(t, HUD_WHEEL_FZ, i, fz[i])
+        hudSetWheel(t, HUD_WHEEL_SURFACE, i, ts[i])
+        hudSetWheel(t, HUD_WHEEL_CARCASS, i, tc[i])
+        hudSetWheel(t, HUD_WHEEL_PRESSURE, i, 220000.0)
+        hudSetWheel(t, HUD_WHEEL_BRAKE, i, br[i])
+        hudSetWheel(t, HUD_WHEEL_UTIL, i, ut[i])
+        hudSetWheel(t, HUD_WHEEL_WEAR, i, wr[i])
+    }
+    if kind == HUD_DEMO_BRAKING {
+        t.speed_ms = 26.0
+        t.rpm = 3400.0
+        t.gear = 3.0
+        t.throttle = 0.0
+        t.brake = 0.92
+        t.clutch = 0.0
+        t.steer_wheel_rad = -0.05
+        t.accel_long_ms2 = -9.4
+        t.accel_lat_ms2 = -0.6
+        t.fuel_rate_kgs = 0.0
+        t.abs_active = 1.0
+        t.tc_active = 0.0
+        t.turn_left = 0.0
+        t.delta_s = 0.184
+        t.engine_torque_nm = -40.0
+        for i in 0 to 4 step 1 {
+            hudSetWheel(t, HUD_WHEEL_BRAKE, i, 420.0 + 60.0 * (i as f64))
+            hudSetWheel(t, HUD_WHEEL_UTIL, i, 0.9 + 0.04 * (i as f64))
+        }
+        hudSetWheel(t, HUD_WHEEL_FZ, 0, 5600.0)
+        hudSetWheel(t, HUD_WHEEL_FZ, 1, 5500.0)
+        hudSetWheel(t, HUD_WHEEL_FZ, 2, 2300.0)
+        hudSetWheel(t, HUD_WHEEL_FZ, 3, 2400.0)
+    }
+    if kind == HUD_DEMO_REDLINE {
+        t.rpm = 7350.0
+        t.gear = 3.0
+        t.speed_ms = 31.0
+        t.throttle = 1.0
+        t.steer_wheel_rad = 0.0
+        t.accel_lat_ms2 = 0.2
+        t.accel_long_ms2 = 5.5
+        t.turn_left = 0.0
+    }
+    if kind == HUD_DEMO_LAUNCH {
+        t.rpm = 4200.0
+        t.gear = 1.0
+        t.speed_ms = 6.0
+        t.throttle = 1.0
+        t.clutch = 0.6
+        t.clutch_slip_rads = 160.0
+        t.steer_wheel_rad = 0.0
+        t.accel_lat_ms2 = 0.1
+        t.accel_long_ms2 = 7.5
+        t.turn_left = 0.0
+        t.tc_active = 1.0
+    }
+    if kind == HUD_DEMO_ELECTRIC {
+        t.is_electric = 1.0
+        t.rpm = 9200.0
+        t.rpm_redline = 15000.0
+        t.rpm_shift = 14000.0
+        t.rpm_idle = 0.0
+        t.gear = 1.0
+        t.gear_count = 1.0
+        t.soc = 0.74
+        t.battery_power_w = 86000.0
+        t.battery_current_a = 210.0
+        t.motor_temp_c = 88.0
+        t.pack_temp_c = 33.0
+        t.fuel_level = 0.0 / 0.0
+        t.fuel_rate_kgs = 0.0 / 0.0
+        t.fuel_used_kg = 0.0 / 0.0
+        t.coolant_c = 0.0 / 0.0
+        t.oil_c = 0.0 / 0.0
+        t.intake_c = 0.0 / 0.0
+        t.boost_kpa = 0.0 / 0.0
+        t.oil_pressure_kpa = 0.0 / 0.0
+    }
+    if kind == HUD_DEMO_SPARSE {
+        # only what a minimal model provides: time, speed, rpm, gear and the pedals
+        hudTelemetryReset(t)
+        t.time_s = time
+        t.speed_ms = 22.0
+        t.rpm = 3100.0
+        t.gear = 2.0
+        t.throttle = 0.4
+        t.brake = 0.0
+    }
+}

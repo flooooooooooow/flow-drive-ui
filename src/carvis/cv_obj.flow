@@ -1,0 +1,389 @@
+# @module carvis.cv_obj
+# Reader and writer for the baked OBJ files of libraries/ui/src/carvis (format in docs/car-visuals.md).
+#
+# A file is plain Wavefront OBJ. Groups are named after the material groups of carvis.cv_mesh: `g name`
+# starts the triangles of that group. Vertex lines are `v x y z r g b ao`: the base colour in linear RGB
+# and the baked ambient occlusion, 0 (closed) to 1 (open). `vt p0 p1` carries the two surface parameters of
+# the vertex (the generated body keeps its mask coordinates there) and `vn` the unit normal. Faces refer to
+# the three streams with one shared index, `f a/a/a b/b/b c/c/c`. Readers that only know `v x y z` and
+# `f` still read the file.
+
+import "stdlib/io.flow"
+import carvis.cv_util { cvAllocF32, cvAllocI }
+import carvis.cv_mesh { CvMesh, cvMeshNew, cvMeshVert, cvMeshTri, cvMeshFinalize, cvGroupName, CV_NGROUPS, CV_BODY }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function strlen(s: string) -> i64
+}
+
+function cvIsSp(c: u8) -> bool {
+    return c == 32 or c == 9 or c == 13
+}
+
+function cvEolAt(b: ptr<u8>, i: i32) -> i32 {
+    let mut k: i32 = i
+    while b[k] != 10 and b[k] != 0 {
+        k = k + 1
+    }
+    return k
+}
+
+# Parses a decimal number at b[i], skipping leading blanks. endOut[0] gets the position after it.
+function cvNum(b: ptr<u8>, i: i32, endOut: ptr<i32>) -> f64 {
+    let mut k: i32 = i
+    while cvIsSp(b[k]) {
+        k = k + 1
+    }
+    let mut neg: bool = false
+    if b[k] == 45 {
+        neg = true
+        k = k + 1
+    } elif b[k] == 43 {
+        k = k + 1
+    }
+    let mut v: f64 = 0.0
+    while b[k] >= 48 and b[k] <= 57 {
+        v = v * 10.0 + ((b[k] - 48) as f64)
+        k = k + 1
+    }
+    if b[k] == 46 {
+        k = k + 1
+        let mut sc: f64 = 0.1
+        while b[k] >= 48 and b[k] <= 57 {
+            v = v + sc * ((b[k] - 48) as f64)
+            sc = sc * 0.1
+            k = k + 1
+        }
+    }
+    if b[k] == 101 or b[k] == 69 {
+        k = k + 1
+        let mut en: bool = false
+        if b[k] == 45 {
+            en = true
+            k = k + 1
+        } elif b[k] == 43 {
+            k = k + 1
+        }
+        let mut e: i32 = 0
+        while b[k] >= 48 and b[k] <= 57 {
+            e = e * 10 + ((b[k] - 48) as i32)
+            k = k + 1
+        }
+        let mut f: f64 = 1.0
+        for q in 0 to e {
+            f = f * 10.0
+        }
+        if en {
+            v = v / f
+        } else {
+            v = v * f
+        }
+    }
+    endOut[0] = k
+    if neg {
+        return 0.0 - v
+    }
+    return v
+}
+
+function cvSameName(b: ptr<u8>, i: i32, e: i32, name: string) -> bool {
+    let n: ptr<u8> = name as ptr<u8>
+    let mut k: i32 = 0
+    while n[k] != 0 {
+        if i + k >= e or b[i + k] != n[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+function cvGroupFromName(b: ptr<u8>, i: i32, e: i32) -> i32 {
+    for g in 0 to CV_NGROUPS {
+        if cvSameName(b, i, e, cvGroupName(g)) {
+            let n: ptr<u8> = cvGroupName(g) as ptr<u8>
+            let mut l: i32 = 0
+            while n[l] != 0 {
+                l = l + 1
+            }
+            if i + l >= e or cvIsSp(b[i + l]) {
+                return g
+            }
+        }
+    }
+    return CV_BODY
+}
+
+# Loads a baked OBJ. Returns null when the file is missing. The mesh is finalised (sorted by group).
+export function cvObjLoad(path: string) -> ptr<CvMesh> {
+    let fr: FileRead = io_read_file(path)
+    if !fr.ok {
+        return null
+    }
+    let b: ptr<u8> = fr.data as ptr<u8>
+    let len: i32 = fr.len as i32
+    let mut nv: i32 = 0
+    let mut nf: i32 = 0
+    let mut i: i32 = 0
+    while i < len {
+        let mut s: i32 = i
+        while cvIsSp(b[s]) {
+            s = s + 1
+        }
+        let e: i32 = cvEolAt(b, s)
+        if b[s] == 118 and b[s + 1] == 32 {
+            nv = nv + 1
+        }
+        if b[s] == 102 and b[s + 1] == 32 {
+            nf = nf + 1
+        }
+        i = e + 1
+    }
+    let m: ptr<CvMesh> = cvMeshNew(nv + 400, nf * 2 + 400)
+    let nrm: ptr<f32> = cvAllocF32(nv * 3 + 3)
+    let mut nn: i32 = 0
+    let mut grp: i32 = CV_BODY
+    let endp: ptr<i32> = cvAllocI(2)
+    let mut vt: i32 = 0
+    i = 0
+    while i < len {
+        let mut s: i32 = i
+        while cvIsSp(b[s]) {
+            s = s + 1
+        }
+        let e: i32 = cvEolAt(b, s)
+        let c0: u8 = b[s]
+        let c1: u8 = b[s + 1]
+        if c0 == 103 and c1 == 32 {
+            grp = cvGroupFromName(b, s + 2, e)
+        } elif c0 == 118 and c1 == 32 {
+            let mut k: i32 = s + 1
+            let mut vals: array<f64, 8> = [0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 0.0]
+            let mut c: i32 = 0
+            while c < 7 {
+                let mut q: i32 = k
+                while q < e and cvIsSp(b[q]) {
+                    q = q + 1
+                }
+                if q >= e {
+                    break
+                }
+                vals[c] = cvNum(b, q, endp)
+                k = endp[0]
+                c = c + 1
+            }
+            let id: i32 = cvMeshVert(m, vals[0], vals[1], vals[2], 0.0, 0.0)
+            m.col[id * 3] = vals[3] as f32
+            m.col[id * 3 + 1] = vals[4] as f32
+            m.col[id * 3 + 2] = vals[5] as f32
+            m.ao[id] = vals[6] as f32
+        } elif c0 == 118 and c1 == 110 {
+            if nn < nv {
+                let x: f64 = cvNum(b, s + 2, endp)
+                let y: f64 = cvNum(b, endp[0], endp)
+                let z: f64 = cvNum(b, endp[0], endp)
+                nrm[nn * 3] = x as f32
+                nrm[nn * 3 + 1] = y as f32
+                nrm[nn * 3 + 2] = z as f32
+                nn = nn + 1
+            }
+        } elif c0 == 118 and c1 == 116 {
+            if vt < nv {
+                let x: f64 = cvNum(b, s + 2, endp)
+                let y: f64 = cvNum(b, endp[0], endp)
+                m.par[vt * 2] = x as f32
+                m.par[vt * 2 + 1] = y as f32
+                vt = vt + 1
+            }
+        } elif c0 == 102 and c1 == 32 {
+            let mut corners: array<i32, 16> = []
+            let mut n: i32 = 0
+            let mut k: i32 = s + 1
+            while k < e and n < 16 {
+                while k < e and cvIsSp(b[k]) {
+                    k = k + 1
+                }
+                if k >= e {
+                    break
+                }
+                let mut v: i32 = 0
+                while b[k] >= 48 and b[k] <= 57 {
+                    v = v * 10 + ((b[k] - 48) as i32)
+                    k = k + 1
+                }
+                corners[n] = v - 1
+                n = n + 1
+                while k < e and !cvIsSp(b[k]) {
+                    k = k + 1
+                }
+            }
+            for q in 1 to n - 1 {
+                cvMeshTri(m, corners[0], corners[q], corners[q + 1], grp)
+            }
+        }
+        i = e + 1
+    }
+    if nn == m.nv {
+        for k in 0 to nn * 3 {
+            m.nrm[k] = nrm[k]
+        }
+    }
+    cvMeshFinalize(m)
+    return m
+}
+
+# ---- writer -------------------------------------------------------------------------------------------
+
+function cvPutStr(buf: ptr<u8>, pos: i32, s: string) -> i32 {
+    let p: ptr<u8> = s as ptr<u8>
+    let mut k: i32 = 0
+    while p[k] != 0 {
+        buf[pos + k] = p[k]
+        k = k + 1
+    }
+    return pos + k
+}
+
+function cvPutInt(buf: ptr<u8>, pos: i32, v: i32) -> i32 {
+    let mut digits: i32 = 1
+    let mut t: i32 = v
+    while t >= 10 {
+        t = t / 10
+        digits = digits + 1
+    }
+    let mut x: i32 = v
+    let mut k: i32 = digits - 1
+    while k >= 0 {
+        buf[pos + k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k - 1
+    }
+    return pos + digits
+}
+
+# Fixed point with dec decimals.
+function cvPutF(buf: ptr<u8>, pos: i32, v: f64, dec: i32) -> i32 {
+    let mut p: i32 = pos
+    let mut x: f64 = v
+    if x < 0.0 {
+        let mut scale: f64 = 1.0
+        for q in 0 to dec {
+            scale = scale * 10.0
+        }
+        if x * scale > -0.5 {
+            x = 0.0
+        }
+    }
+    if x < 0.0 {
+        buf[p] = 45
+        p = p + 1
+        x = 0.0 - x
+    }
+    let mut scale: f64 = 1.0
+    for q in 0 to dec {
+        scale = scale * 10.0
+    }
+    let r: i64 = (x * scale + 0.5) as i64
+    let ip: i64 = r / (scale as i64)
+    let fp: i64 = r - ip * (scale as i64)
+    p = cvPutInt(buf, p, ip as i32)
+    buf[p] = 46
+    p = p + 1
+    let mut d: i32 = dec - 1
+    let mut f: i64 = fp
+    let mut digs: array<i32, 8> = []
+    while d >= 0 {
+        digs[d] = (f % 10) as i32
+        f = f / 10
+        d = d - 1
+    }
+    for q in 0 to dec {
+        buf[p + q] = (48 + digs[q]) as u8
+    }
+    return p + dec
+}
+
+# Writes a mesh as a baked OBJ. header is a comment line. Returns false when the file cannot be written.
+export function cvObjWrite(m: ptr<CvMesh>, path: string, header: string) -> bool {
+    let cap: i64 = (m.nv as i64) * 150 + (m.nt as i64) * 48 + 4096
+    let buf: ptr<u8> = malloc(cap) as ptr<u8>
+    let mut p: i32 = 0
+    p = cvPutStr(buf, p, "# ")
+    p = cvPutStr(buf, p, header)
+    p = cvPutStr(buf, p, "\n# v x y z r g b ao, vt p0 p1, vn, f a/a/a. Groups are carvis material groups.\n")
+    for i in 0 to m.nv {
+        p = cvPutStr(buf, p, "v ")
+        p = cvPutF(buf, p, m.pos[i * 3] as f64, 5)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.pos[i * 3 + 1] as f64, 5)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.pos[i * 3 + 2] as f64, 5)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.col[i * 3] as f64, 4)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.col[i * 3 + 1] as f64, 4)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.col[i * 3 + 2] as f64, 4)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.ao[i] as f64, 3)
+        buf[p] = 10
+        p = p + 1
+    }
+    let mut anyPar: bool = false
+    for i in 0 to m.nv * 2 {
+        if m.par[i] != 0.0 {
+            anyPar = true
+            break
+        }
+    }
+    if anyPar {
+        for i in 0 to m.nv {
+            p = cvPutStr(buf, p, "vt ")
+            p = cvPutF(buf, p, m.par[i * 2] as f64, 4)
+            buf[p] = 32
+            p = cvPutF(buf, p + 1, m.par[i * 2 + 1] as f64, 4)
+            buf[p] = 10
+            p = p + 1
+        }
+    }
+    for i in 0 to m.nv {
+        p = cvPutStr(buf, p, "vn ")
+        p = cvPutF(buf, p, m.nrm[i * 3] as f64, 4)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.nrm[i * 3 + 1] as f64, 4)
+        buf[p] = 32
+        p = cvPutF(buf, p + 1, m.nrm[i * 3 + 2] as f64, 4)
+        buf[p] = 10
+        p = p + 1
+    }
+    let mut cur: i32 = -1
+    for t in 0 to m.nt {
+        if m.tmat[t] != cur {
+            cur = m.tmat[t]
+            p = cvPutStr(buf, p, "g ")
+            p = cvPutStr(buf, p, cvGroupName(cur))
+            p = cvPutStr(buf, p, "\nusemtl ")
+            p = cvPutStr(buf, p, cvGroupName(cur))
+            buf[p] = 10
+            p = p + 1
+        }
+        p = cvPutStr(buf, p, "f")
+        for k in 0 to 3 {
+            let v: i32 = m.idx[t * 3 + k] + 1
+            buf[p] = 32
+            p = cvPutInt(buf, p + 1, v)
+            buf[p] = 47
+            if anyPar {
+                p = cvPutInt(buf, p + 1, v)
+            } else {
+                p = p + 1
+            }
+            buf[p] = 47
+            p = cvPutInt(buf, p + 1, v)
+        }
+        buf[p] = 10
+        p = p + 1
+    }
+    return io_write_bytes(path, buf, p as i64)
+}

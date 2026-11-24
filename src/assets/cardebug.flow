@@ -1,0 +1,89 @@
+# @module assets.cardebug
+# Debug overlay for the car: draws the suspension linkage as lines, the hardpoints, the centre of mass
+# and the tire forces as arrows, in 3D over the rendered car. It draws lines and sprites only, so it can
+# be called after assets.carrender.crDraw with the same view-projection matrix. Nothing in the live
+# drive example calls it.
+#
+#   cdDraw(params, state, diag, viewProj, forceScale)
+#
+# forceScale is metres of arrow per 1000 N. Colours: upper arm orange, lower arm blue, tie rod green,
+# spring and damper violet, upright white; tire forces fz green (up), fx red (along the wheel heading),
+# fy blue (to the left of the wheel); centre of mass yellow cross.
+#
+# Names carry a cd prefix.
+
+import "stdlib/render3d.flow"
+import vehicle.vmath { Vec3d, Mat3d, vec, vadd, vscale, mfromq, mvec, mmul }
+import vehicle.kinematics { KinSpec, KinPose, kinUpperBall, kinLowerBall, kinTieRodOuter, kinSpringPoint, kinContact }
+import vehicle.hifi { HvParams, HvState, HvCorner, HvDiag, HvWheel, hvKin, hvGetCorner, hvGetWheel }
+
+function cdPoint(rb: Mat3d, pos: Vec3d, q: Vec3d) -> V3 {
+    let w: Vec3d = vadd(pos, mvec(rb, q))
+    return v3(w.x as f32, w.y as f32, w.z as f32)
+}
+
+function cdLine(vp: &[f32], a: V3, b: V3, col: V3) -> void {
+    r3d_line3(vp, a, b, col)
+}
+
+function cdArrow(vp: &[f32], from: V3, to: V3, col: V3) -> void {
+    r3d_line3(vp, from, to, col)
+    r3d_sprite(vp, to, 0.03, col)
+}
+
+function cdCorner(p: HvParams, s: HvState, d: HvDiag, i: i32, rb: Mat3d, vp: &[f32], forceScale: f32) -> void {
+    let k: KinSpec = hvKin(p, i)
+    let c: HvCorner = hvGetCorner(s, i)
+    let pose: KinPose = c.pose
+    let pos: Vec3d = s.position
+    let ubj: V3 = cdPoint(rb, pos, kinUpperBall(k, pose))
+    let lbj: V3 = cdPoint(rb, pos, kinLowerBall(k, pose))
+    let orange: V3 = v3(1.0, 0.55, 0.10)
+    let blue: V3 = v3(0.25, 0.55, 1.0)
+    cdLine(vp, cdPoint(rb, pos, k.uf), ubj, orange)
+    cdLine(vp, cdPoint(rb, pos, k.ur), ubj, orange)
+    cdLine(vp, cdPoint(rb, pos, k.lf), lbj, blue)
+    cdLine(vp, cdPoint(rb, pos, k.lr), lbj, blue)
+    cdLine(vp, cdPoint(rb, pos, k.tri), cdPoint(rb, pos, kinTieRodOuter(k, pose)), v3(0.2, 0.9, 0.3))
+    cdLine(vp, cdPoint(rb, pos, k.springTop), cdPoint(rb, pos, kinSpringPoint(k, pose)), v3(0.75, 0.40, 1.0))
+    cdLine(vp, ubj, lbj, v3(1.0, 1.0, 1.0))
+    r3d_sprite(vp, ubj, 0.022, v3(1.0, 1.0, 1.0))
+    r3d_sprite(vp, lbj, 0.022, v3(1.0, 1.0, 1.0))
+    # Tire force arrows at the contact point. The wheel heading is the upright x axis projected on the
+    # ground, the lateral direction is up cross heading (to the left).
+    let w: HvWheel = hvGetWheel(d, i)
+    let ru: Mat3d = mmul(rb, pose.rot)
+    let ex: Vec3d = mvec(ru, vec(1.0, 0.0, 0.0))
+    let mut hx: f64 = ex.x
+    let mut hz: f64 = ex.z
+    let hl: f64 = sqrt(hx * hx + hz * hz) + 1.0e-9
+    hx = hx / hl
+    hz = hz / hl
+    let cp: Vec3d = vadd(pos, mvec(rb, kinContact(k, pose)))
+    let o: V3 = v3(cp.x as f32, cp.y as f32 + 0.01, cp.z as f32)
+    let sc: f32 = forceScale / 1000.0
+    cdArrow(vp, o, v3(o.x, o.y + (w.fz as f32) * sc, o.z), v3(0.2, 1.0, 0.3))
+    cdArrow(vp, o, v3(o.x + (hx as f32) * (w.fx as f32) * sc, o.y, o.z + (hz as f32) * (w.fx as f32) * sc), v3(1.0, 0.25, 0.2))
+    cdArrow(vp, o, v3(o.x + (hz as f32) * (w.fy as f32) * sc, o.y, o.z - (hx as f32) * (w.fy as f32) * sc), v3(0.3, 0.5, 1.0))
+}
+
+extern {
+    function sqrt(x: f64) -> f64
+}
+
+# Draw the overlay for the whole car.
+export function cdDraw(p: HvParams, s: HvState, d: HvDiag, vp: &[f32], forceScale: f32) -> void {
+    let rb: Mat3d = mfromq(s.orientation)
+    for i in 0 to 4 {
+        cdCorner(p, s, d, i, rb, vp, forceScale)
+    }
+    let c: V3 = v3(s.position.x as f32, s.position.y as f32, s.position.z as f32)
+    let yel: V3 = v3(1.0, 0.9, 0.1)
+    let ax: Vec3d = mvec(rb, vec(0.25, 0.0, 0.0))
+    let ay: Vec3d = mvec(rb, vec(0.0, 0.25, 0.0))
+    let az: Vec3d = mvec(rb, vec(0.0, 0.0, 0.25))
+    cdLine(vp, v3(c.x - (ax.x as f32), c.y - (ax.y as f32), c.z - (ax.z as f32)), v3(c.x + (ax.x as f32), c.y + (ax.y as f32), c.z + (ax.z as f32)), yel)
+    cdLine(vp, v3(c.x - (ay.x as f32), c.y - (ay.y as f32), c.z - (ay.z as f32)), v3(c.x + (ay.x as f32), c.y + (ay.y as f32), c.z + (ay.z as f32)), yel)
+    cdLine(vp, v3(c.x - (az.x as f32), c.y - (az.y as f32), c.z - (az.z as f32)), v3(c.x + (az.x as f32), c.y + (az.y as f32), c.z + (az.z as f32)), yel)
+    r3d_sprite(vp, c, 0.05, yel)
+}
