@@ -2,7 +2,7 @@
 
 A heads-up display, telemetry panels, powertrain views and the drawing of the car itself, written in Flow.
 
-**Status.** Version 0.1.0. The HUD is checked by image and layout tests, and its adapter for `vehicle.hifi` is checked field by field against the telemetry recorder. The car presentation tests need the drive app and are not shipped with this package.
+**Status.** Version 0.1.1. The HUD is checked by image and layout tests, and its adapter for `vehicle.hifi` is checked field by field against the telemetry recorder. The car presentation tests need the drive app and are not shipped with this package.
 
 ## Install
 
@@ -34,10 +34,10 @@ carvis = "flow_packages/flow-drive-ui/src/carvis"
 assets = "flow_packages/flow-drive-ui/src/assets"
 
 [dependencies]
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.0" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.0" }
-flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.0" }
-flow-drive-ui = { git = "https://github.com/flooooooooooow/flow-drive-ui", tag = "v0.1.0" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.1" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.1" }
+flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.1" }
+flow-drive-ui = { git = "https://github.com/flooooooooooow/flow-drive-ui", tag = "v0.1.1" }
 ```
 
 Then run `flow pkg install`.
@@ -116,6 +116,7 @@ tools/run_hud_gallery.sh      # stills of every layout
 - Gears in the gearbox view are discs seen at an angle. Tooth contact is drawn and is not computed.
 - The gearbox view shows a constant efficiency because the model has one.
 - The car presentation tests (`tests/carvis`) import the drive app and stay in the stack repository.
+- The car pass runs on the GPU when the world renderer has its Metal backend, the car shader (`native/metal/car.metal`) is found at `build/metal/car.metal` and the frame's sky and shade triangles are on the GPU. Otherwise it runs on the CPU. `tools/build_metal.sh` of `flow-game-engine` puts the copy there.
 
 ## Documents
 

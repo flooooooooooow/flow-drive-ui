@@ -24,7 +24,7 @@ import carvis.cv_mesh { CvMesh, cvMeshNew, CV_BODY, CV_UNDER, CV_INTERIOR, CV_MI
 import carvis.cv_model { CvModel }
 import carvis.cv_shadow { cvShadowQueue }
 import carvis.cv_susp { cvSuspBuild }
-import render.raster { rr_env, rr_depth_ptr, rr_color_ptr, rr_set_overlay, rr_now_ms }
+import render.raster { rr_env, rr_depth_ptr, rr_color_ptr, rr_set_overlay, rr_now_ms, rr_metal_overlay_shader, rr_metal_overlay_request, rr_overlay_gpu_used }
 
 extern {
     function sqrtf(x: f32) -> f32
@@ -35,6 +35,11 @@ extern {
     function sinf(x: f32) -> f32
     function cosf(x: f32) -> f32
     function flow_atomic_fetch_add_i32(ptr: ptr<i32>, val: i32, memorder: i32) -> i32
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fread(p: ptr<void>, size: i64, n: i64, f: ptr<void>) -> i64
+    function fclose(f: ptr<void>) -> i32
+    function getenv(name: string) -> ptr<u8>
+    function calloc(n: i64, size: i64) -> ptr<void>
 }
 
 export struct CvView {
@@ -140,6 +145,13 @@ let mut cv_tmp: ptr<i32> = null
 let mut cv_ms: ptr<f64> = null
 let mut cv_susMesh: ptr<CvMesh> = null
 let mut cv_mat: ptr<f64> = null
+# The car pass on the GPU: the shader of libraries/ui/native/metal/car.metal, handed to the Metal backend of
+# the world renderer as its overlay. cv_gpuOn is the switch, cv_gpuReady says the shader built.
+let mut cv_gpuOn: bool = true
+let mut cv_gpuReady: bool = false
+let mut cv_gpuList: ptr<i32> = null
+let mut cv_gpuP: ptr<f32> = null
+const CV_GPU_PARAMS: i32 = 112
 
 # Selectable body colours: name, red, green, blue (display values), flake, clear coat.
 export function cvPaintCount() -> i32 {
@@ -253,6 +265,126 @@ export function cvLastLod() -> i32 {
     return cv_lastLod
 }
 
+# Switches the car pass on the GPU on or off. FLOW_DRIVE_CAR_GPU=off does the same at start.
+export function cvSetGpuEnabled(on: bool) -> void {
+    cv_gpuOn = on
+}
+
+# True when the last world frame drew the car on the GPU.
+export function cvGpuUsed() -> bool {
+    return cv_gpuReady and rr_overlay_gpu_used()
+}
+
+# Reads the car shader and hands it to the Metal backend. tools/build_metal.sh puts a copy next to the
+# backend library. FLOW_DRIVE_CAR_SHADER names another file.
+function cvGpuInit() -> void {
+    let off: ptr<u8> = getenv("FLOW_DRIVE_CAR_GPU")
+    if off != null and off[0] == 111 and off[1] == 102 {
+        cv_gpuOn = false
+    }
+    let named: ptr<u8> = getenv("FLOW_DRIVE_CAR_SHADER")
+    let mut f: ptr<void> = null
+    if named != null {
+        f = fopen(named as string, "rb")
+    }
+    if f == null {
+        f = fopen("build/metal/car.metal", "rb")
+    }
+    if f == null {
+        f = fopen("libraries/ui/native/metal/car.metal", "rb")
+    }
+    if f == null {
+        f = fopen("flow_packages/flow-drive-ui/native/metal/car.metal", "rb")
+    }
+    if f == null {
+        f = fopen("native/metal/car.metal", "rb")
+    }
+    if f == null {
+        return
+    }
+    let cap: i64 = 262144
+    let text: ptr<u8> = calloc(cap, 1) as ptr<u8>
+    let n: i64 = fread(text as ptr<void>, 1, cap - 1, f)
+    let r: i32 = fclose(f)
+    if n <= 0 {
+        return
+    }
+    text[n] = 0
+    cv_gpuReady = rr_metal_overlay_shader(text)
+    if cv_gpuReady {
+        cv_gpuList = cvAllocI(TCAP * 3)
+        cv_gpuP = cvAllocF32(CV_GPU_PARAMS)
+    }
+}
+
+# Hands the car of this frame to the Metal backend: the triangles of the three pass lists in order, and
+# the parameters of the shader (car.metal lists them).
+function cvGpuRequest() -> void {
+    let mut n: i32 = 0
+    let mut opaque: i32 = 0
+    for pass in 0 to 3 {
+        for t in 0 to cv_nt {
+            if ((cv_tmp[t * 3] >> pass) & 1) != 0 {
+                cv_gpuList[n] = t
+                n = n + 1
+            }
+        }
+        if pass == 0 {
+            opaque = n
+        }
+    }
+    let p: ptr<f32> = cv_gpuP
+    p[0] = cv_w as f32
+    p[1] = cv_h as f32
+    p[2] = cv_fpx
+    p[3] = cv_fpy
+    p[4] = cv_rx
+    p[5] = cv_ry
+    p[6] = cv_rz
+    p[7] = cv_ux
+    p[8] = cv_uy
+    p[9] = cv_uz
+    p[10] = cv_fx
+    p[11] = cv_fy
+    p[12] = cv_fz
+    p[13] = cv_Lx
+    p[14] = cv_Ly
+    p[15] = cv_Lz
+    p[16] = cv_sunr
+    p[17] = cv_sung
+    p[18] = cv_sunb
+    p[19] = cv_ambr
+    p[20] = cv_ambg
+    p[21] = cv_ambb
+    p[22] = cv_zr
+    p[23] = cv_zg
+    p[24] = cv_zb
+    p[25] = cv_hr
+    p[26] = cv_hg
+    p[27] = cv_hb
+    p[28] = cv_glow
+    p[29] = cv_env[10]
+    p[30] = cv_pr
+    p[31] = cv_pg
+    p[32] = cv_pb
+    p[33] = cv_flake
+    p[34] = cv_clear
+    p[35] = cv_head as f32
+    p[36] = if cv_brake { 1.0 } else { 0.0 }
+    p[37] = if cv_rev { 1.0 } else { 0.0 }
+    p[38] = if cv_sigL { 1.0 } else { 0.0 }
+    p[39] = if cv_sigR { 1.0 } else { 0.0 }
+    p[40] = cv_tyreR
+    p[41] = if cv_proc { 1.0 } else { 0.0 }
+    p[42] = cv_len
+    p[43] = cv_nwin as f32
+    p[44] = cv_exposure
+    for i in 0 to 64 {
+        p[48 + i] = if i < cv_nwin * 8 { cv_win[i] } else { 0.0 }
+    }
+    rr_metal_overlay_request(cv_sc as ptr<void>, cv_nv * 16, cv_va as ptr<void>, cv_nv * ST * 4, cv_tri as ptr<void>, cv_nt * 16, cv_gpuList as ptr<void>, n * 4, p, CV_GPU_PARAMS, opaque * 3, (n - opaque) * 3)
+}
+
 export function cvSetExposure(e: f64) -> void {
     cv_exposure = e as f32
 }
@@ -329,6 +461,7 @@ function cvInit() -> void {
     cv_win = cvAllocF32(64)
     cv_ready = true
     rr_set_overlay(cvOverlay as ptr<i8>)
+    cvGpuInit()
 }
 
 # ---- sky and reflections -------------------------------------------------------------------------------
@@ -1033,6 +1166,25 @@ function cvOverlay(arg: ptr<i8>) -> void {
     if !cv_active {
         return
     }
+    # On a frame whose car the GPU drew there is nothing to draw here. The bands are marked taken, so a
+    # later frame without a car does not draw this one.
+    if rr_overlay_gpu_used() {
+        let taken: i32 = flow_atomic_fetch_add_i32(&cv_counter[0], NBMAX + 1, 5)
+        let noLists: i32 = flow_atomic_fetch_add_i32(&cv_counter[3], 1, 5)
+        return
+    }
+    # The frame fell back to the CPU without its band lists: the first worker here writes them and the
+    # others wait for it. cv_counter[2] is the claim and cv_counter[3] the done mark.
+    if flow_atomic_fetch_add_i32(&cv_counter[3], 0, 5) == 0 {
+        if flow_atomic_fetch_add_i32(&cv_counter[2], 1, 5) == 0 {
+            let n: i32 = cvBin()
+            let done: i32 = flow_atomic_fetch_add_i32(&cv_counter[3], 1, 5)
+        } else {
+            while flow_atomic_fetch_add_i32(&cv_counter[3], 0, 5) == 0 {
+                let spin: i32 = 0
+            }
+        }
+    }
     let id: i32 = (arg as ptr<i32>)[0]
     let sc: ptr<f32> = &cv_scratch[id * 64]
     while true {
@@ -1153,15 +1305,10 @@ function cvCullBack(g: i32) -> bool {
     return g == CV_BODY or g == CV_PAINT2 or g == CV_TYRE or g == CV_RIM or g == CV_HUB or g == CV_DISC or g == CV_CALIPER or g == CV_LAMP or g == CV_BRAKELAMP or g == CV_SIGNAL or g == CV_WHEEL_MARK or g == CV_MIRRORGLASS
 }
 
-# Bins the queued triangles into the three pass lists, band by band. A first sweep finds each triangle's
-# bands and lists and counts them; a second sweep writes the lists.
-function cvBin() -> i32 {
+# Finds the pass lists and the bands of rows of every queued triangle (cv_tmp: lists, first band, last band).
+function cvClassify() -> void {
     let nb: i32 = (cv_h + BANDH - 1) / BANDH
     cv_nb = nb
-    let stride: i32 = NBMAX + 1
-    for i in 0 to 3 * stride {
-        cv_cnt[i] = 0
-    }
     for t in 0 to cv_nt {
         let rec: i32 = t * 4
         let word: i32 = cv_tri[rec + 3]
@@ -1219,6 +1366,24 @@ function cvBin() -> i32 {
         cv_tmp[t * 3] = lists
         cv_tmp[t * 3 + 1] = b0
         cv_tmp[t * 3 + 2] = b1
+    }
+}
+
+# Writes the three pass lists band by band from the classification, for the CPU pass. A first sweep counts,
+# a second writes. Returns 0 when the lists do not fit.
+function cvBin() -> i32 {
+    let nb: i32 = cv_nb
+    let stride: i32 = NBMAX + 1
+    for i in 0 to 3 * stride {
+        cv_cnt[i] = 0
+    }
+    for t in 0 to cv_nt {
+        let lists: i32 = cv_tmp[t * 3]
+        if lists == 0 {
+            continue
+        }
+        let b0: i32 = cv_tmp[t * 3 + 1]
+        let b1: i32 = cv_tmp[t * 3 + 2]
         for p in 0 to 3 {
             if ((lists >> p) & 1) == 0 {
                 continue
@@ -1238,6 +1403,9 @@ function cvBin() -> i32 {
         cv_start[p * stride + nb] = acc
     }
     if acc > cv_listCap {
+        for i in 0 to 3 * stride + 3 {
+            cv_start[i] = 0
+        }
         return 0
     }
     for t in 0 to cv_nt {
@@ -1415,11 +1583,23 @@ export function cvDrawCar(m: ptr<CvModel>, s: HvState, v: CvView, l: CvLights, p
         cvAddMesh(cv_susMesh, rbp, rbp, s.position.x, s.position.y, s.position.z, v.camX, v.camY, v.camZ, 0.0, 0.0, false, false)
     }
     let tt1: f64 = rr_now_ms()
-    let n: i32 = cvBin()
+    cvClassify()
+    # The band lists are for the CPU pass. With the GPU pass asked for they are written only if the frame
+    # falls back to the CPU (cvOverlay).
+    let askGpu: bool = cv_gpuReady and cv_gpuOn and cv_nt > 0
+    cv_counter[2] = 0
+    cv_counter[3] = 0
+    if !askGpu {
+        let n: i32 = cvBin()
+        cv_counter[3] = 1
+    }
     let tt2: f64 = rr_now_ms()
     cv_counter[0] = 0
     cv_done[0] = 0
     cv_active = true
+    if askGpu {
+        cvGpuRequest()
+    }
     cv_lastTris = cv_nt
     let mut daylight: f64 = (cv_Ly as f64) * 3.0
     if daylight > 1.0 {

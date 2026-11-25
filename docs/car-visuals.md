@@ -103,6 +103,19 @@ the world ambient times `(0.35 + 0.65 (0.5 + 0.5 n_y)) ao`.
   world shade soups, so it darkens the road and the grass and does not follow terrain that bends under the car.
 - Not done: shadows of the car on itself, reflections of nearby objects, headlamp light on the road, rain.
 
+### The car pass on the GPU
+
+`libraries/ui/native/metal/car.metal` is the same shading as a Metal shader: `cvShade`, `cvEnvRad`,
+`cvWindowCover`, `cvProcDetail` and the pixel loop of `cvDrawTri`, term for term. `cvDrawCar` hands the
+screen positions, the vertex attributes, the triangles and the three pass lists to the Metal backend of the
+world renderer as its overlay (`docs/metal-renderer.md`). The opaque list is drawn with the depth test of the
+world. The two glass lists read the colour behind them and add the glass.
+
+The band lists of the CPU pass are written only when a frame falls back to the CPU.
+`cvSetGpuEnabled(false)` or `FLOW_DRIVE_CAR_GPU=off` selects the CPU pass, and `cvGpuUsed` reports what the
+last frame did. `tests/carvis/carvis_test_gpu.flow` holds the GPU pass to the CPU pass. The reference image of
+`carvis_test_render` is the CPU pass.
+
 ## Wheels and suspension
 
 Wheel meshes spin by `HvCorner.spinAngle` and steer and camber with the solved `pose.rot`, on the hub position
