@@ -2,7 +2,7 @@
 
 A heads-up display, telemetry panels, powertrain views and the drawing of the car itself, written in Flow.
 
-**Status.** Version 0.1.3. The HUD is checked by image and layout tests, and its adapter for `vehicle.hifi` is checked field by field against the telemetry recorder. The car presentation tests need the drive app and are not shipped with this package.
+**Status.** Version 0.1.4. The HUD is checked by image and layout tests, and its adapter for `vehicle.hifi` is checked field by field against the telemetry recorder. The car presentation tests need the drive app and are not shipped with this package.
 
 ## Install
 
@@ -34,10 +34,10 @@ carvis = "flow_packages/flow-drive-ui/src/carvis"
 assets = "flow_packages/flow-drive-ui/src/assets"
 
 [dependencies]
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.3" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.3" }
-flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.3" }
-flow-drive-ui = { git = "https://github.com/flooooooooooow/flow-drive-ui", tag = "v0.1.3" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
+flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.4" }
+flow-drive-ui = { git = "https://github.com/flooooooooooow/flow-drive-ui", tag = "v0.1.4" }
 ```
 
 Then run `flow pkg install`.
