@@ -1,6 +1,6 @@
 [package]
 name = "flow-drive-ui"
-version = "0.1.4"
+version = "0.1.5"
 description = "HUD, telemetry panels, powertrain views and car presentation in Flow"
 license = "MIT"
 
@@ -35,7 +35,7 @@ skid = "flow_packages/flow-game-engine/src/skid"
 [dependencies]
 herbie = { git = "https://github.com/flooooooooooow/herbie", tag = "v0.3.1" }
 flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
-flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.4" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.5" }
+flow-game-engine = { git = "https://github.com/flooooooooooow/flow-game-engine", tag = "v0.1.5" }
 
 [dev-dependencies]
