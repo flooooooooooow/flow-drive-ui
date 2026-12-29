@@ -28,25 +28,25 @@
     "flow-vehicle-sim": {
       "version": {
         "git": "https://github.com/flooooooooooow/flow-vehicle-sim",
-        "tag": "v0.1.4"
+        "tag": "v0.1.5"
       },
       "source": "git",
       "resolved": {
         "git": "https://github.com/flooooooooooow/flow-vehicle-sim",
-        "tag": "v0.1.4",
-        "rev": "b736597e2d488ab043e78b5b7b10cb851ee77ef8"
+        "tag": "v0.1.5",
+        "rev": "5d6a824c908f6f72297d797ec0a774a1d8004350"
       }
     },
     "flow-game-engine": {
       "version": {
         "git": "https://github.com/flooooooooooow/flow-game-engine",
-        "tag": "v0.1.4"
+        "tag": "v0.1.5"
       },
       "source": "git",
       "resolved": {
         "git": "https://github.com/flooooooooooow/flow-game-engine",
-        "tag": "v0.1.4",
-        "rev": "7fcf7091b6e7bf668f544c486a4b3157856b5ed9"
+        "tag": "v0.1.5",
+        "rev": "8f1a1b5e31e9fe3752ddec6d2f09eb209d7b3d4d"
       }
     }
   }
